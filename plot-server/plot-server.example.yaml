@@ -1,0 +1,52 @@
+# plot-server.yaml: a commented example. Relative paths are read from the
+# folder this file is in. Run with:  python -m plotserver --config plot-server.yaml
+# A test loads this file (with its paths swapped), so keep it valid.
+
+# How clients reach this server: http (the default; the listen,
+# auth_token_file and user_header keys below) or stdio (for a client that
+# launches it, such as Claude Desktop; remove those three keys). The
+# --transport flag overrides this.
+transport: http
+
+# The MCP endpoint (http://<listen>/mcp). Loopback only: Open WebUI on the
+# same host connects here.
+listen: 127.0.0.1:8095
+
+# Token P: Open WebUI must send "Authorization: Bearer <this>" on every request.
+auth_token_file: C:\mcp\plot\mcp-token
+
+# The header Open WebUI stamps with the signed-in user's id. When set, a call
+# without it is refused, and the id is forwarded on every data fetch.
+user_header: X-OpenWebUI-User-Id
+
+# Where data URLs may point: one entry per mssql-mcp-toolkit data listener
+# (its --data-addr). A URL is fetched only if its scheme, host and port match
+# a prefix exactly and its path starts with the prefix's path. Use IP
+# literals, so DNS cannot change what a name points at.
+sources:
+  - name: wincap
+    prefix: http://127.0.0.1:8091/data/
+    token_file: C:\mcp\plot\wincap-data-token   # token D: that server's --data-auth-token-file
+    forward_user_header: X-OpenWebUI-User-Id    # header name sent on the fetch; that server's --user-header
+  - name: sis
+    prefix: http://127.0.0.1:8093/data/
+    token_file: C:\mcp\plot\sis-data-token
+    forward_user_header: X-OpenWebUI-User-Id
+
+# Limits on the fetch. Redirects are never followed.
+fetch:
+  connect_timeout: 5s
+  read_timeout: 30s
+  max_response_bytes: 33554432    # 32 MiB, counted while reading
+
+charts:
+  dir: D:\mcp\charts                             # each chart is written here as <uuid>.png
+  url: https://myapp.example.com/charts/{file}   # what the reply links to; {file} = <uuid>.png, {id} = <uuid>
+  listen: 127.0.0.1:8096                         # optional: serve /charts/ here, for a reverse proxy to forward
+  return_image: true                             # also return the chart as an MCP image item
+  retention: 0                                   # 0 = never delete; e.g. 90d
+
+render:
+  workers: 2               # render processes
+  timeout: 30s             # a chart past this kills its worker, which is replaced
+  max_memory: 1073741824   # per-worker address-space cap on Linux and macOS; 0 = none

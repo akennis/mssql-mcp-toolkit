@@ -1,0 +1,13 @@
+# The Python packages the plot server needs, at the versions it is tested
+# with. Install into a venv (see setup-venv.ps1 / setup-venv.sh):
+#
+#   py -3.12 -m venv C:\mcp-plot\venv
+#   C:\mcp-plot\venv\Scripts\pip install -r requirements.txt
+#
+# These pins need Python 3.11 or later.
+mcp==1.26.0
+httpx==0.28.1
+pyyaml==6.0.3
+pandas==3.1.1
+matplotlib==3.11.2
+numpy==2.5.5

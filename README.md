@@ -13,6 +13,8 @@ it at a database and an LLM client can query it in two ways:
   per-domain servers, and large results are kept in server memory under short
   *handles* that the model pages, passes between tools, and combines with
   set/filter/group/join operators, instead of copying ids from reply to reply.
+  With `--data-addr`, a separate [plot server](plot-server/README.md) can chart
+  a handle: `<prefix>_data_url` gives the model a short-lived URL for its rows.
 
 **One server process serves exactly one database.** Register the binary a second
 time, with its own connection string and `--tool-prefix`, for a second database
@@ -33,6 +35,7 @@ time, with its own connection string and `--tool-prefix`, for a second database
 - [Stored results: handles and operators](#stored-results-handles-and-operators)
 - [Safety](#safety)
 - [Several databases](#several-databases)
+- [Distributing to Claude Desktop users](#distributing-to-claude-desktop-users)
 - [Testing](#testing)
 - [Layout](#layout)
 
@@ -108,6 +111,14 @@ Windows: `%APPDATA%\Claude\`) and restart Claude Desktop:
   }
 }
 ```
+
+For charts, add `--data-addr` and `--data-auth-token-file` to these `args` and
+register the plot server beside it, both over stdio: see
+[Claude Desktop on Windows](plot-server/README.md#claude-desktop-on-windows).
+
+To give the server to other people, build an extension bundle instead of asking
+them to edit this file: they double-click one `.mcpb` file and there is nothing to
+configure. See [Distributing to Claude Desktop users](#distributing-to-claude-desktop-users).
 
 #### Claude Code
 
@@ -280,7 +291,8 @@ not passing it.
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--conn-string` | *(required)* | SQL Server connection string, in `sqlserver://` URL or ADO (`key=value;`) form |
+| `--conn-string` | *(required, or `--conn-string-file`)* | SQL Server connection string, in `sqlserver://` URL or ADO (`key=value;`) form |
+| `--conn-string-file` | *(none)* | A file whose contents (trimmed; a UTF-8 BOM is ignored) are the connection string. Use it instead of `--conn-string` to keep a password out of the client config, e.g. a file on a share readable only by an AD group. A local or UNC path, or `smb://server/share/path`: Windows reads that as `\\server\share\path`; macOS mounts the share first, as Finder's Connect to Server does (keychain or Kerberos login, else the system sign-in dialog), then reads it from the mount. Passing both is an error |
 | `--tool-prefix` | *(required, except with `--query-tools-only`)* | Prefix for every built-in tool: `--tool-prefix=sales` gives `sales_query` |
 | `--transport` | `stdio` | `stdio` (a client launches the binary) or `http` (listen on localhost) |
 | `--http-addr` | `127.0.0.1:8080` | Loopback address for `--transport=http`. **Rejected under stdio** |
@@ -306,6 +318,11 @@ not passing it.
 | `--max-stored-cell-bytes` | `65536` (64 KiB) | Cap on a value kept in a stored result — what `show_field` can return. `0` = no limit |
 | `--display-cell-chars` | `200` | Longest value, in characters, a reply over a stored result shows; a longer one ends `…[+N chars, row R]` and `show_field` returns the rest. `0` = show whole |
 | `--calc-sql` | `false` | Also expose `<prefix>_calc_sql`, a read-only SQLite `SELECT` over stored results |
+| `--data-addr` | *(none)* | Either transport: loopback address of the [data listener](#charts-data-urls-for-a-plot-server), e.g. `127.0.0.1:8091`. Turns on `<prefix>_data_url`. Needs `--result-store` and `--data-auth-token-file` |
+| `--data-auth-token-file` | *(none)* | File holding the bearer token the data listener takes. Must differ from `--http-auth-token-file`'s |
+| `--data-url-ttl` | `10m` | How long a data URL works after it is made |
+| `--data-url-base` | `http://<data-addr>` | URL prefix data URLs start with, when the plot server reaches the listener by another name |
+| `--data-plot-tool` | *(none)* | The plot tool's name as the model sees it (e.g. `plot_plot`), so the instructions can name it |
 | `--metadata-dir` | *(none)* | Directory of `.md`/`.html` table documentation named `schema.table.md`. See [Metadata](#metadata-documentation-for-the-model) |
 | `--metadata-dir-schema` | *(none)* | Schema assumed for files in `--metadata-dir` named `table.md`. Needs `--metadata-dir` |
 | `--metadata-file` | *(none)* | `schema.table:path/to/file.md`; repeatable |
@@ -452,6 +469,7 @@ a debug aid; turn it off again afterwards.
 | `<prefix>_show`, `<prefix>_show_field` | Handles on (the default). Every server | Page a stored result; read a value that was shown cut |
 | Operators (`set_union`, `filter`, `join`, …) | Handles on. One server | See [Stored results](#stored-results-handles-and-operators) |
 | `<prefix>_calc_sql` | `--calc-sql` | Read-only SQLite `SELECT` over stored results |
+| `<prefix>_data_url` | `--data-addr`. Every server, beside `show` | A short-lived URL a plot server reads a handle's rows from. See [Charts](#charts-data-urls-for-a-plot-server) |
 | Your tools | `--query-tools` | See [The tool file](#the-tool-file-yaml) |
 
 Without a prefix (`--query-tools-only` allows that), the unprefixed name is used.
@@ -1044,6 +1062,73 @@ server. Each server's initialize instructions explain handles and name the
 operators in the exact form the model calls them; under
 `--tool-call-name='{server}_{tool}'` that is `<label>_<prefix>_filter`.
 
+### Charts: data URLs for a plot server
+
+This server draws no charts. A separate MCP server, the
+[plot server](plot-server/README.md) in `plot-server/`, does. The model passes
+it a URL from which to read a handle's rows, and pandas `DataFrame.plot`
+keywords. `--data-addr` opens the listener those URLs point at and adds
+`<prefix>_data_url` beside `show` on every server:
+
+```json
+{"Handle": "qx4"}
+```
+
+```
+Data URL for qx4 (classes) · 6 rows · 4 columns: CourseName, Section, EnrolledCount, Room
+http://127.0.0.1:8091/data/q3Vt0n6bX1kL8m2Zr7yWcA
+Valid for 10 minutes (until 15:42 UTC), and only for your user. Pass it to plot_plot as DataURL, with the columns to chart; never copy rows into a chart.
+```
+
+The data listener is plain HTTP on its own loopback port, not MCP. It answers
+`GET /data/<capability>[?columns=A,B]` with the handle's visible columns as JSON
+(`columns` with each one's SQL type and a `kind` such as `integer`, `decimal` or
+`date`; `rows` as arrays; `truncated` and the capture notes). An unknown or
+hidden column is a `400` that lists the visible ones. Three checks guard it,
+and all three must pass:
+
+1. **`Authorization: Bearer <token>` with the `--data-auth-token-file` token.**
+   The MCP token is refused here, and this token is refused on the MCP
+   listeners, so the plot server can read rows but cannot run queries. The two
+   tokens must differ.
+2. **A live capability.** The 22-character random part of the URL, minted by
+   `<prefix>_data_url` and valid for `--data-url-ttl`. It can be fetched more
+   than once until then, and it never outlives its handle.
+3. **The same user.** The `--user-header` value on the fetch must be the user
+   the capability was minted for. The plot server passes on the header Open WebUI
+   gave it, so a URL from one user's chat is useless in another's.
+
+A missing or expired capability and someone else's get the same `404`; the log
+says which check failed, and never prints a whole capability. A non-loopback
+`Host` gets `403`. The header is a claim, as on the MCP listeners: whoever holds
+the data token can claim any user, which is why the capability check exists.
+`--data-addr` without `--user-header` logs a warning, since every caller then
+shares one owner.
+
+```
+--transport=http --http-addr=127.0.0.1:8090 --http-auth-token-file=C:\mcp\mcp-token
+--user-header=X-OpenWebUI-User-Id
+--data-addr=127.0.0.1:8091 --data-auth-token-file=C:\mcp\data-token --data-plot-tool=plot_plot
+```
+
+**Under `--transport=stdio`** the data listener runs beside the stdio session:
+MCP stays on stdin/stdout, and port `--data-addr` is the only one the process
+opens. Every handle then belongs to the one client that launched the process,
+so the user check is satisfied without a header. The token and capability
+checks still apply. This is how Claude Desktop runs both servers:
+
+```
+--tool-prefix=sales --conn-string=...
+--data-addr=127.0.0.1:8091 --data-auth-token-file=C:\mcp\data-token --data-plot-tool=plot
+```
+
+A second copy of the same server (a second client launching it) cannot take the
+same port, and fails at startup saying so; give each copy its own `--data-addr`.
+
+Setting up the plot server, its sources and Open WebUI is described in
+[plot-server/README.md](plot-server/README.md), which also has a step-by-step
+[Claude Desktop on Windows](plot-server/README.md#claude-desktop-on-windows) setup.
+
 ### When a model gets stuck in a loop
 
 A small model that is refused tends to send the identical call again, or to try
@@ -1084,8 +1169,12 @@ else here is defence in depth.
   the database, are dropped when unused for `--result-store-ttl`, and with
   `--user-header` are readable only by the user who created them.
   `--result-store=false` turns them off.
+- **`--data-addr` serves stored rows over HTTP** to whoever holds the data token,
+  a live capability URL and the matching user header. It is loopback-only, its
+  token cannot call MCP tools, and capabilities expire after `--data-url-ttl`.
 - **The connection string is an argument:** visible in `ps` and in the client's
-  config file. Restrict that file's permissions and keep it out of version control.
+  config file. Restrict that file's permissions and keep it out of version control,
+  or pass `--conn-string-file` so neither shows the password.
 
 ## Several databases
 
@@ -1109,6 +1198,138 @@ next call, and the result says so. Register another server instead:
 }
 ```
 
+## Distributing to Claude Desktop users
+
+`bundle/build-bundle.ps1` packages one database's server as a Claude Desktop
+extension: a `.mcpb` file (an [MCP Bundle](https://github.com/modelcontextprotocol/mcpb))
+that a user installs by double-clicking it, or by dragging it onto **Claude
+Desktop → Settings → Extensions**. The user needs no Go, no Node, no terminal and
+no config file, and the install shows no form to fill in. The bundle carries the
+binary and your tool files; Claude Desktop launches it over stdio.
+
+### Build a bundle
+
+Requires Windows PowerShell 5.1 or later and Go (the script builds the binaries
+itself). Run it from the repo:
+
+```powershell
+.\bundle\build-bundle.ps1 `
+  -Name schooltool -DisplayName SchoolTool -Version 1.0.0 `
+  -ToolPrefix st `
+  -QueryTools C:\path\to\st-query-tools.yaml `
+  -ConnStringFile '\\fileserver.example.local\mcp$\schooltool.conn' `
+  -IncludeMac
+```
+
+The result is `bundle\dist\schooltool-1.0.0.mcpb` (`bundle/dist/` is
+git-ignored). If the execution policy refuses the script, run it as
+`powershell -ExecutionPolicy Bypass -File .\bundle\build-bundle.ps1 …`.
+
+| Parameter | Required | Meaning |
+| --- | --- | --- |
+| `-Name` | yes | Machine name of the bundle; the file is `<Name>-<Version>.mcpb` |
+| `-ToolPrefix` | yes | The server's `--tool-prefix` |
+| `-QueryTools` | yes | The root [tool file](#the-tool-file-yaml). It and every file it pulls in through `include:` are bundled |
+| `-ConnStringFile` | yes | Where users' machines read the connection string: a UNC path or the same file as `smb://`. See [The connection-string file](#the-connection-string-file) |
+| `-Version` | no | Semver, default `1.0.0`. Raise it for every build you hand out; installing a higher version replaces the old one |
+| `-DisplayName`, `-Description`, `-Author` | no | What Claude Desktop shows |
+| `-IconPath` | no | A square PNG |
+| `-IncludeMac` | no | Also build for macOS (see [macOS](#macos)). Without it the bundle is Windows only |
+| `-ExtraArgs` | no | Other server flags, e.g. `-ExtraArgs '--max-rows=500','--query-timeout=60s'` |
+| `-AllowWrites` | no | Leave out `--read-only`, for tool files whose statements must write |
+| `-OutDir` | no | Output folder, default `bundle\dist` |
+| `-SkipValidation` | no | Skip starting the built server (below) |
+
+### What a bundle always contains
+
+The bundled server runs with:
+
+```
+--read-only --conn-string-file=<-ConnStringFile> --tool-prefix=<-ToolPrefix>
+--query-tools=<bundled copy of -QueryTools> --query-tools-only  <-ExtraArgs>
+```
+
+- **Only your tools.** `--query-tools-only` is always passed, so there is no
+  `<prefix>_query` (model-written T-SQL, which can also read the system catalog)
+  and no `<prefix>_get_metadata` / `<prefix>_list_metadata`. The model gets your
+  YAML tools, `describe_tool`, and the [handle tools](#stored-results-handles-and-operators).
+- **Refused in `-ExtraArgs`:** `--calc-sql` (model-written SQLite), `--metadata-*`,
+  the plot server's `--data-*`, the HTTP transport's `--http-*` and
+  `--transport`; flags the script sets itself; and any value that is a local
+  path, since users' PCs will not have it.
+- **No password.** The connection string is read from the share at run time.
+  The build also fails if a bundled YAML file has a `connectionString:` with a
+  password in it.
+- **Checked before packing.** The script starts the built server against a
+  dummy connection (tool files load before the server connects) and lists its
+  tools twice, once from the bundled tool files and once from the originals. It
+  fails if the two lists differ, which would mean a missed `include:` file, or
+  if any of the removed tools is present. The manifest lists the tools, so the
+  install dialog shows them.
+
+### The connection-string file
+
+`--conn-string-file` reads the connection string from a file: one line, the
+whole file trimmed (a UTF-8 BOM, as Notepad writes, is ignored). Put it on a
+share that only the users' AD group can read, in both the share and the NTFS
+permissions. Anyone in that group can read the password, so the login in it
+should be a [least-privilege login](#2-create-a-least-privilege-login).
+
+Give `-ConnStringFile` one path to the file, in either form; the script writes
+the native form for each platform:
+
+| You pass | Windows command gets | macOS command gets |
+| --- | --- | --- |
+| `\\fileserver.example.local\mcp$\st.conn` | the same UNC path | `smb://fileserver.example.local/mcp$/st.conn` |
+| `smb://fileserver.example.local/mcp$/st.conn` | `\\fileserver.example.local\mcp$\st.conn` | the same URL |
+
+- **Use the server's fully qualified name.** Domain PCs resolve a short name;
+  Macs often do not.
+- **No user name or password in the path.** Each user reaches the share with
+  their own login; the server refuses an `smb://` URL that carries a password.
+- **Hidden shares (`mcp$`) and spaces work.** Keep the path in single quotes in
+  PowerShell so `$` is not read as a variable.
+- **Users must be able to reach the file server**, on site or on VPN, on either
+  platform.
+
+### macOS
+
+With `-IncludeMac` the script builds `darwin/amd64` and `darwin/arm64` and
+merges them into one universal binary, so the same bundle runs on Intel and
+Apple Silicon Macs. It is packed with Unix permissions so it unpacks as an
+executable, and the build fails if the arm64 half lacks the code signature
+macOS requires (Go's linker adds an ad-hoc one).
+
+macOS cannot open `\\server\share` paths, so the Mac command reads the file as
+`smb://`. On startup the server checks the `mount` table for the share (server
+names match regardless of case, and a short name matches its FQDN). If it is not
+mounted, the server mounts it the way Finder's **Connect to Server** does, with
+AppleScript's `mount volume`: that uses a saved keychain login or a Kerberos
+ticket, and otherwise shows the macOS sign-in dialog once, where the user can
+choose **Remember this password in my keychain**. The server then reads the file
+from wherever the share was mounted. To check a Mac can do this, open
+**Finder → Go → Connect to Server**, enter `smb://fileserver.example.local/mcp$`,
+and open the file.
+
+Two caveats:
+
+- **Gatekeeper.** The Mac binary is only ad-hoc signed. If macOS treats the
+  unpacked files as downloaded from the internet, it refuses to run them with an
+  "unidentified developer" error. The fix is to sign with an Apple Developer ID
+  certificate and notarize, which the script does not do yet. Test the bundle on
+  a Mac before handing it out.
+- **A slow sign-in can time out.** The server waits up to two minutes for the
+  sign-in dialog before it starts, and Claude Desktop may report the extension
+  as failed sooner. Restarting Claude Desktop fixes it once the login is saved.
+
+### Installing and updating
+
+1. Put the `.mcpb` somewhere users can download it (a file share or intranet page).
+2. Users double-click it, or drag it onto **Claude Desktop → Settings →
+   Extensions**, and click **Install**.
+3. For an update, rebuild with a higher `-Version` and hand out the new file;
+   installing it replaces the old version.
+
 ## Testing
 
 ```bash
@@ -1121,7 +1342,18 @@ per-database identity, the output budget and markdown rendering, multi-result-se
 handling, timeout versus cancellation, the tool-file loader (groups, includes,
 shared parameters, validation), stored results and the operator engine, the
 failure-loop breaker, and end-to-end MCP round trips over stdio and over a real
-loopback socket, including the refusal to bind anywhere but localhost.
+loopback socket, including the refusal to bind anywhere but localhost, and the
+data listener's token, capability and user checks.
+
+Two parts need more than the default run:
+
+- **`--conn-string-file` on Windows.** `connfile_windows_test.go` reads a real
+  file through `\\localhost\c$\…` and through the matching `smb://` URL. It
+  runs only on Windows, and skips itself if the admin share is not reachable.
+  The macOS mount logic is tested on every platform with `mount` and `osascript`
+  replaced by fakes; it has no automated test on a real Mac.
+- **`bundle/mcpbtool`** is included in `go test ./...`. Its universal-binary test
+  cross-compiles a small program for both Mac architectures; `-short` skips it.
 
 ## Layout
 
@@ -1136,12 +1368,17 @@ loopback socket, including the refusal to bind anywhere but localhost.
 | `querytools.go` | The tool-file loader: shapes, groups, includes, validation, and tool registration |
 | `describe.go` | The describe tool and the notes appended to the initialize instructions |
 | `caller.go` | The bearer-token check and the per-call user identity |
+| `connfile.go` | `--conn-string-file`: local, UNC and `smb://` paths, and mounting the share on macOS |
+| `dataroute.go`, `datacaps.go` | `<prefix>_data_url`, the data listener and its flags; the capability store |
 | `store.go`, `handles.go`, `profile.go` | The per-user result store, handle capture and `@handle` arguments, result profiles |
 | `handletools.go` | `show` and the operator tools |
 | `calc.go`, `calcparse.go`, `calcexpr.go` | The in-memory SQLite engine, the condition and aggregate grammar, `calc` arithmetic |
 | `loopbreak.go` | The consecutive-failure STOP notice |
 | `config.yaml` | A commented Continue.dev configuration, two databases |
 | `query-tools.example.yaml` | A worked `--query-tools` file; kept loadable by the tests |
+| `plot-server/` | The separate plot MCP server (Python), with its own README |
+| `bundle/build-bundle.ps1` | Builds a Claude Desktop extension (`.mcpb`); see [Distributing to Claude Desktop users](#distributing-to-claude-desktop-users) |
+| `bundle/mcpbtool/` | Packaging helper the script builds and runs: merges the Mac binaries into a universal one, and writes the zip with Unix permissions |
 
 ## License
 

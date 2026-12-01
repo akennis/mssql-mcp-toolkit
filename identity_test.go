@@ -230,7 +230,7 @@ func TestLoadedConfigNamesTheToolAfterThePrefix(t *testing.T) {
 	}
 	// The three database tools, and the stored-result tools beside them;
 	// every one of them carries the prefix.
-	if want := 3 + len(handleToolNames(cfg)) - 1; len(tools.Tools) != want { // calc_sql is off by default
+	if want := 3 + len(handleToolNames(cfg)) - 2; len(tools.Tools) != want { // calc_sql and data_url are off by default
 		t.Fatalf("got %d tools, want %d: %+v", len(tools.Tools), want, tools.Tools)
 	}
 	var queryTool *mcp.Tool

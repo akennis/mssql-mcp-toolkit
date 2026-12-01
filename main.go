@@ -107,6 +107,19 @@ type config struct {
 	// runs, so a handle made on one group's port is readable on another's.
 	results *resultStore
 	calc    *calcEngine
+	// dataAddr is the --data-addr loopback listener that serves stored rows
+	// to a plot server through capability URLs, and turns on
+	// <prefix>_data_url. dataAuthToken is the bearer token that listener
+	// takes (never the MCP one), dataURLTTL how long a capability lives,
+	// dataURLBase the URL prefix replies put in front of /data/<cap>, and
+	// dataPlotTool the plot tool's name for the instructions. dataCaps is
+	// the capability store, made by ensureRuntime. See dataroute.go.
+	dataAddr      string
+	dataAuthToken string
+	dataURLTTL    time.Duration
+	dataURLBase   string
+	dataPlotTool  string
+	dataCaps      *dataCapStore
 	// The output budget. Each uses 0 for "no cap", and all three default to a
 	// real limit: an uncapped result is read by a model with a finite context
 	// window, and one SELECT is enough to fill it. See budget.
@@ -295,6 +308,9 @@ func run(args []string) error {
 	if cfg.userHeader != "" && cfg.httpAuthToken == "" {
 		log.Printf("warning: --user-header is set without --http-auth-token-file; any process that can reach the port can claim to be any user")
 	}
+	if cfg.dataAddr != "" && cfg.transport == transportHTTP && cfg.userHeader == "" {
+		log.Printf("warning: --data-addr is set without --user-header; data URLs are then checked against the one shared owner, not per user")
+	}
 
 	db, err := openDB(cfg)
 	if err != nil {
@@ -444,6 +460,9 @@ func newServerFor(cfg *config, db *sql.DB, pool *connPool, build serverBuild) *m
 		if build.show {
 			registerShowTool(server, cfg, build.server)
 			registerShowFieldTool(server, cfg, build.server)
+			if cfg.dataOn() {
+				registerDataURLTool(server, cfg, build.server)
+			}
 		}
 		if build.operators {
 			registerOperatorTools(server, cfg, build.server)
@@ -715,7 +734,9 @@ func loadConfig(args []string) (*config, error) {
 	// the wrong database answers a question.
 	fs := flag.NewFlagSet(serverName, flag.ContinueOnError)
 	fs.StringVar(&cfg.connString, "conn-string", "",
-		"REQUIRED: SQL Server connection string, in ADO or sqlserver:// URL form")
+		"REQUIRED (or --conn-string-file): SQL Server connection string, in ADO or sqlserver:// URL form")
+	connStringFile := fs.String("conn-string-file", "",
+		"a file holding the connection string, in place of --conn-string, so a password stays out of the client config and the process arguments; read once at startup. A local or UNC path, or smb://server/share/path (on Windows read as \\\\server\\share\\path; on macOS the share is mounted first, as Finder's Connect to Server does)")
 	fs.StringVar(&cfg.toolPrefix, "tool-prefix", "",
 		"REQUIRED (except with --query-tools-only): prefix for every built-in tool this server exposes, so <prefix>_query cannot collide with another database's")
 	transport := fs.String("transport", string(transportStdio),
@@ -744,6 +765,16 @@ func loadConfig(args []string) (*config, error) {
 		"how long a stored result is kept after it was last used")
 	fs.BoolVar(&cfg.calcSQL, "calc-sql", false,
 		"also expose calc_sql, which runs a read-only SQLite SELECT over stored results; off by default")
+	dataAddr := fs.String("data-addr", "",
+		"a loopback address for the data listener, which serves stored results to a plot server through short-lived capability URLs; turns on <prefix>_data_url; needs --data-auth-token-file. Works under either transport: under stdio it is the one port this process opens")
+	dataTokenFile := fs.String("data-auth-token-file", "",
+		"with --data-addr (required), a file holding the bearer token the data listener takes; it must differ from --http-auth-token-file's")
+	fs.DurationVar(&cfg.dataURLTTL, "data-url-ttl", defaultDataURLTTL,
+		"with --data-addr, how long a data URL works after <prefix>_data_url made it")
+	fs.StringVar(&cfg.dataURLBase, "data-url-base", "",
+		"with --data-addr, the URL prefix data URLs start with, when the plot server reaches the listener by another name; the default is http://<data-addr>")
+	fs.StringVar(&cfg.dataPlotTool, "data-plot-tool", "",
+		"with --data-addr, the plot tool's name as the model sees it (e.g. plot_plot), so the instructions can name it")
 	fs.IntVar(&cfg.maxRows, "max-rows", defaultMaxRows,
 		"maximum rows returned per query; 0 means no limit")
 	fs.IntVar(&cfg.maxBytes, "max-bytes", defaultMaxBytes,
@@ -789,8 +820,18 @@ func loadConfig(args []string) (*config, error) {
 		return nil, err
 	}
 
+	if *connStringFile != "" {
+		if !isBlank(cfg.connString) {
+			return nil, errors.New("pass --conn-string or --conn-string-file, not both")
+		}
+		s, err := readConnStringFile(*connStringFile)
+		if err != nil {
+			return nil, err
+		}
+		cfg.connString = s
+	}
 	if isBlank(cfg.connString) {
-		return nil, errors.New("no connection string: pass --conn-string")
+		return nil, errors.New("no connection string: pass --conn-string or --conn-string-file")
 	}
 	if cfg.maxRows < 0 {
 		return nil, fmt.Errorf("--max-rows must be 0 (no limit) or positive, got %d", cfg.maxRows)
@@ -935,6 +976,9 @@ func loadConfig(args []string) (*config, error) {
 		if err := resolveGroupPorts(cfg); err != nil {
 			return nil, err
 		}
+	}
+	if err := checkDataFlags(cfg, fs, *dataAddr, *dataTokenFile); err != nil {
+		return nil, err
 	}
 
 	return cfg, nil

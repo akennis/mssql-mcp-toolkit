@@ -31,6 +31,7 @@ const (
 	describeToolSuffix     = "describe_tool"
 	showToolSuffix         = "show"
 	showFieldToolSuffix    = "show_field"
+	dataURLToolSuffix      = "data_url"
 )
 
 var toolSuffixes = append([]string{
@@ -40,6 +41,7 @@ var toolSuffixes = append([]string{
 	describeToolSuffix,
 	showToolSuffix,
 	showFieldToolSuffix,
+	dataURLToolSuffix,
 }, operatorSuffixes...)
 
 // toolName composes one tool's name from this server's prefix.

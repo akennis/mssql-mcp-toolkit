@@ -38,7 +38,7 @@ var operatorSuffixes = []string{opUnion, opIntersect, opDifference, opFilter, op
 // handleToolNames is every tool name the stored-result tools can take on this
 // server, so a --query-tools file cannot define one that shadows them.
 func handleToolNames(cfg *config) map[string]bool {
-	names := map[string]bool{showToolName(cfg): true, showFieldToolName(cfg): true}
+	names := map[string]bool{showToolName(cfg): true, showFieldToolName(cfg): true, dataURLToolName(cfg): true}
 	for _, s := range operatorSuffixes {
 		names[prefixedName(cfg, s)] = true
 	}

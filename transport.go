@@ -68,16 +68,20 @@ func parseTransport(value string) (transportMode, error) {
 // that can reach the port can read everything the SQL login can read. Binding
 // it to a routable interface would publish the database to the network, so an
 // address that would do that is a startup error, not a warning.
-func localhostAddr(addr string) (string, error) {
+func localhostAddr(addr string) (string, error) { return localhostAddrFor("--http-addr", addr) }
+
+// localhostAddrFor is localhostAddr for the flag named flagName, which its
+// errors name.
+func localhostAddrFor(flagName, addr string) (string, error) {
 	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil {
-		return "", fmt.Errorf("--http-addr must be in host:port form, got %q: %w", addr, err)
+		return "", fmt.Errorf("%s must be in host:port form, got %q: %w", flagName, addr, err)
 	}
 	// A named port ("http") would resolve, but it reads as a typo more often
 	// than it reads as intent.
 	number, err := strconv.Atoi(port)
 	if err != nil || number < 0 || number > 65535 {
-		return "", fmt.Errorf("--http-addr port must be a number between 0 and 65535, got %q", port)
+		return "", fmt.Errorf("%s port must be a number between 0 and 65535, got %q", flagName, port)
 	}
 	switch {
 	case host == "":
@@ -90,12 +94,12 @@ func localhostAddr(addr string) (string, error) {
 	default:
 		ip := net.ParseIP(host)
 		if ip == nil {
-			return "", fmt.Errorf("--http-addr host must be localhost or a loopback IP address, got %q", host)
+			return "", fmt.Errorf("%s host must be localhost or a loopback IP address, got %q", flagName, host)
 		}
 		if !ip.IsLoopback() {
 			return "", fmt.Errorf(
-				"--http-addr host must be a loopback address: %q would expose this database to the network, "+
-					"and this server has no authentication", host)
+				"%s host must be a loopback address: %q would expose this database to the network, "+
+					"and this server has no authentication", flagName, host)
 		}
 	}
 	return net.JoinHostPort(host, port), nil
@@ -109,9 +113,44 @@ func serve(ctx context.Context, cfg *config, servers []namedServer) error {
 		return serveHTTP(ctx, cfg, servers)
 	default:
 		// stdio has one stream, so it has one server: buildServers has already
-		// collapsed any groups into it.
+		// collapsed any groups into it. The data listener, when configured,
+		// runs beside it: MCP over stdin/stdout, rows over loopback HTTP.
+		if cfg.dataOn() {
+			stop, err := startDataListener(cfg)
+			if err != nil {
+				return err
+			}
+			defer stop()
+		}
 		return serveStdio(ctx, servers[0].server)
 	}
+}
+
+// startDataListener opens the data listener on its own, for the stdio mode,
+// and returns the function that shuts it down. The port is opened before
+// anything is served, so a taken port is a startup error. Its log lines go to
+// stderr, as all logging does; stdout is the protocol stream.
+func startDataListener(cfg *config) (func(), error) {
+	lis, err := net.Listen("tcp", cfg.dataAddr)
+	if err != nil {
+		return nil, fmt.Errorf("listening on %s for data URLs: %w (is another copy of this server already running?)", cfg.dataAddr, err)
+	}
+	srv := &http.Server{
+		Handler:           dataHandler(cfg),
+		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      2 * time.Minute,
+	}
+	log.Printf("listening for data URL fetches on http://%s", lis.Addr())
+	go func() {
+		if err := srv.Serve(lis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("warning: data listener stopped: %v", err)
+		}
+	}()
+	return func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownGrace)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}, nil
 }
 
 func serveStdio(ctx context.Context, server *mcp.Server) error {
@@ -137,6 +176,8 @@ func serveHTTP(ctx context.Context, cfg *config, servers []namedServer) error {
 		name string
 		http *http.Server
 		lis  net.Listener
+		// data marks the data listener, which serves no MCP.
+		data bool
 	}
 
 	var running []instance
@@ -162,9 +203,37 @@ func serveHTTP(ctx context.Context, cfg *config, servers []namedServer) error {
 		})
 	}
 
+	// The data listener, when --data-addr is set: plain HTTP for a plot
+	// server, opened with the others so a taken port is a startup error too.
+	if cfg.dataOn() {
+		lis, err := net.Listen("tcp", cfg.dataAddr)
+		if err != nil {
+			for _, in := range running {
+				in.lis.Close()
+			}
+			return fmt.Errorf("listening on %s for data URLs: %w", cfg.dataAddr, err)
+		}
+		running = append(running, instance{
+			name: "data",
+			http: &http.Server{
+				Handler:           dataHandler(cfg),
+				ReadHeaderTimeout: 10 * time.Second,
+				// A plot server that stops reading must not hold a stored
+				// result's rows in a write forever.
+				WriteTimeout: 2 * time.Minute,
+			},
+			lis:  lis,
+			data: true,
+		})
+	}
+
 	// The resolved address, not the requested one, so a --http-addr of
 	// 127.0.0.1:0 tells the operator which port they actually got.
 	for _, in := range running {
+		if in.data {
+			log.Printf("listening for data URL fetches on http://%s", in.lis.Addr())
+			continue
+		}
 		log.Printf("listening for MCP over HTTP on http://%s (%s)", in.lis.Addr(), in.name)
 	}
 

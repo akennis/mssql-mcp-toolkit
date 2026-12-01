@@ -36,17 +36,21 @@ const sharedCaller = "shared"
 // readAuthToken reads the shared secret from a file. The token lives in a
 // file rather than on the command line, where ps would show it to every user
 // of the host.
-func readAuthToken(path string) (string, error) {
+func readAuthToken(path string) (string, error) { return readTokenFile("--http-auth-token-file", path) }
+
+// readTokenFile is readAuthToken for the flag named flagName, which its
+// errors name.
+func readTokenFile(flagName, path string) (string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("--http-auth-token-file: %w", err)
+		return "", fmt.Errorf("%s: %w", flagName, err)
 	}
 	token := strings.TrimSpace(string(data))
 	if token == "" {
-		return "", fmt.Errorf("--http-auth-token-file: %s is empty", path)
+		return "", fmt.Errorf("%s: %s is empty", flagName, path)
 	}
 	if strings.ContainsAny(token, " \t\r\n") {
-		return "", fmt.Errorf("--http-auth-token-file: the token in %s contains whitespace; it must be a single line with no spaces", path)
+		return "", fmt.Errorf("%s: the token in %s contains whitespace; it must be a single line with no spaces", flagName, path)
 	}
 	return token, nil
 }
@@ -82,7 +86,23 @@ func callerOf(cfg *config, req *mcp.CallToolRequest) (string, bool) {
 	if req == nil || req.Extra == nil || req.Extra.Header == nil {
 		return "", false
 	}
-	user := strings.TrimSpace(req.Extra.Header.Get(cfg.userHeader))
+	return ownerFromHeader(cfg, req.Extra.Header)
+}
+
+// ownerFromHeader is the owner an HTTP request's headers name: the shared
+// owner without --user-header, else the user it carries. The data listener
+// uses it too, so a data URL is checked against exactly the owner its handle
+// was stored under.
+func ownerFromHeader(cfg *config, h http.Header) (string, bool) {
+	// Under stdio every handle belongs to the one client that launched the
+	// process, so the data listener serves that owner's handles.
+	if cfg.transport != transportHTTP {
+		return localCaller, true
+	}
+	if cfg.userHeader == "" {
+		return sharedCaller, true
+	}
+	user := strings.TrimSpace(h.Get(cfg.userHeader))
 	if user == "" {
 		return "", false
 	}

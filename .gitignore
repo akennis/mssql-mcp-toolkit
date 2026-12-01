@@ -34,3 +34,6 @@ go.work.sum
 
 # Build output
 /mssql-mcp-toolkit
+
+# Built extension bundles
+/bundle/dist/

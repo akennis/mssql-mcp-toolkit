@@ -55,6 +55,9 @@ func (cfg *config) ensureRuntime() {
 		cfg.calc = newCalcEngine()
 		cfg.results.onEvict = cfg.calc.drop
 	}
+	if cfg.dataAddr != "" && cfg.dataCaps == nil {
+		cfg.dataCaps = newDataCapStore(cfg.dataURLTTL)
+	}
 }
 
 // handlesOn reports whether stored results are in use.
@@ -1355,6 +1358,14 @@ func handleNotes(cfg *config, build serverBuild) string {
 	}
 	fmt.Fprintf(&b, "- Never count, compare, combine or compute over results yourself; the operators %s do it exactly: %s, %s, %s (set logic on a key column), %s, %s (conditions, counts per group, 'only X' checks), %s, %s, %s (joins, columns, top N) and %s (arithmetic, percentages, medians).\n",
 		place, op(opUnion), op(opIntersect), op(opDifference), op(opFilter), op(opGroup), op(opJoin), op(opProject), op(opSort), op(opCalc))
+	if cfg.dataOn() && build.show {
+		plot := "the plot server's plot tool"
+		if cfg.dataPlotTool != "" {
+			plot = cfg.dataPlotTool
+		}
+		fmt.Fprintf(&b, "- To chart a result, call %s with its handle and pass the URL it returns as DataURL to %s, with DataFrame.plot keywords; never write plotting code or copy rows into a chart.\n",
+			callNameOn(cfg, build.server, dataURLToolName(cfg)), plot)
+	}
 	b.WriteString("- In the answer, name the school year, building and other entities the result covers.\n")
 	b.WriteString("- Handles are yours alone, expire after a while unused, and do not survive a server restart; an unknown handle means run the query again.\n")
 	return b.String()
