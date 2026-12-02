@@ -7,7 +7,8 @@
     double-clicking. Everything comes from the parameters; no client config is
     read. The bundled server runs with:
 
-      --conn-string-file=<-ConnStringFile> --tool-prefix=<-ToolPrefix>
+      --conn-string-file=<-ConnStringFile> (or --conn-string=<-ConnString>)
+      --tool-prefix=<-ToolPrefix>
       --query-tools=<bundled copy of -QueryTools> --query-tools-only --read-only
       <-ExtraArgs>
 
@@ -24,7 +25,9 @@
         and the HTTP transport's --http-*;
       * reads the connection string from -ConnStringFile at run time, so no
         password is in the bundle (the file lives on a share with an ACL that
-        limits who can read it);
+        limits who can read it); or, with -ConnString, bakes in a connection
+        string that uses Windows (integrated) authentication and so carries no
+        password - one that does carry a password is refused;
       * starts the bundled server and lists its tools, checking that the
         bundled tool files load the same tools as the originals;
       * writes manifest.json and zips everything into <name>-<version>.mcpb.
@@ -50,7 +53,16 @@
     Where users' machines read the connection string from: a UNC path such as
     \\fileserver.example.local\mcp$\schooltool.conn, or the same file as
     smb://fileserver.example.local/mcp$/schooltool.conn. Windows gets the UNC
-    form, macOS the smb:// form.
+    form, macOS the smb:// form. Give this or -ConnString, not both.
+
+.PARAMETER ConnString
+    A connection string to bake into the bundle as --conn-string, for Windows
+    (integrated) authentication, e.g.
+    'server=sqlhost.example.local;database=Sales;trusted_connection=yes'. It
+    must not carry a password: the bundle is a zip anyone who has it can read.
+    Every user connects as their own Windows account, so each needs read access
+    in SQL Server. Windows only: cannot be combined with -IncludeMac. Give this
+    or -ConnStringFile, not both.
 
 .PARAMETER ExtraArgs
     Other mssql-mcp-toolkit flags to pass through, e.g. @('--max-rows=500',
@@ -94,13 +106,21 @@
         -QueryTools C:\Users\me\projects\st-query-tools\st-query-tools.yaml `
         -ConnStringFile '\\fileserver.example.local\mcp$\schooltool.conn' `
         -IncludeMac
+
+.EXAMPLE
+    .\bundle\build-bundle.ps1 `
+        -Name sales -DisplayName Sales -Version 1.0.0 `
+        -ToolPrefix sales `
+        -QueryTools C:\Users\me\projects\sales-tools\sales-tools.yaml `
+        -ConnString 'server=sqlhost.example.local;database=Sales;trusted_connection=yes;encrypt=true'
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]*$')] [string] $Name,
     [Parameter(Mandatory)] [ValidatePattern('^[A-Za-z0-9_]+$')] [string] $ToolPrefix,
     [Parameter(Mandatory)] [string] $QueryTools,
-    [Parameter(Mandatory)] [string] $ConnStringFile,
+    [string] $ConnStringFile,
+    [string] $ConnString,
     [string[]] $ExtraArgs = @(),
     [switch] $AllowWrites,
     [ValidatePattern('^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$')]
@@ -118,6 +138,23 @@ Set-StrictMode -Version 3
 $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path $PSScriptRoot -Parent
+
+# Exactly one source for the connection string.
+if ([string]::IsNullOrWhiteSpace($ConnStringFile) -eq [string]::IsNullOrWhiteSpace($ConnString)) {
+    throw 'Give exactly one of -ConnStringFile and -ConnString.'
+}
+if ($ConnString) {
+    $ConnString = $ConnString.Trim()
+    # The bundle is a zip: anything in its manifest is readable by whoever has
+    # the file. Only a string that authenticates as the user may be baked in.
+    if ($ConnString -match '(?i)(^|;)\s*(password|pwd)\s*=' -or $ConnString -match '://[^/@\s]+:[^/@\s]*@') {
+        throw '-ConnString carries a password, which would ship inside the bundle to every user. Use Windows authentication (trusted_connection=yes), or put the string in a file on a share and pass -ConnStringFile.'
+    }
+    if ($ConnString -notmatch '(?i)(trusted_connection|integrated security)\s*=\s*(yes|true|sspi)|authenticator\s*=\s*winsspi') {
+        Write-Warning '-ConnString does not ask for Windows authentication (trusted_connection=yes); check that users can connect with it.'
+    }
+    if ($IncludeMac) { throw '-ConnString is for Windows authentication, which the macOS build cannot use. Leave out -IncludeMac, or use -ConnStringFile.' }
+}
 if (-not $OutDir) { $OutDir = Join-Path $PSScriptRoot 'dist' }
 if (-not $DisplayName) { $DisplayName = $Name }
 if (-not $Description) { $Description = "SQL Server query tools for $DisplayName." }
@@ -417,7 +454,7 @@ $notes = New-Object System.Collections.Generic.List[string]
 $add = { param($n, $v) $final.Add([pscustomobject]@{ Name = $n; Value = $v; HasValue = ($null -ne $v) }) }
 
 if (-not $AllowWrites) { & $add 'read-only' $null }
-& $add 'conn-string-file' $ConnStringFile
+if ($ConnString) { & $add 'conn-string' $ConnString } else { & $add 'conn-string-file' $ConnStringFile }
 & $add 'tool-prefix' $ToolPrefix
 & $add 'query-tools' "$DirToken/tools/$(Split-Path $queryToolsSource -Leaf)"
 & $add 'query-tools-only' $null
@@ -435,9 +472,11 @@ $notes.Add('--query-tools-only: no ad hoc SQL or metadata tools')
 if ($AllowWrites) { $notes.Add('--read-only left out (-AllowWrites)') }
 
 $connFlag = $final | Where-Object Name -eq 'conn-string-file' | Select-Object -First 1
-$connPath = $connFlag.Value
+$connPath = $(if ($connFlag) { $connFlag.Value })
 $connSmb = $null
-if ($connPath -match '^(?i)smb://') {
+if ($ConnString) {
+    $notes.Add('--conn-string baked in (Windows authentication; no password in the bundle)')
+} elseif ($connPath -match '^(?i)smb://') {
     # Windows gets the native UNC form; the server accepts either.
     $connSmb = $connPath
     $connPath = ConvertTo-UncPath $connPath
@@ -448,7 +487,7 @@ if ($connPath -match '^(?i)smb://') {
     if ($IncludeMac) { throw "--conn-string-file=$connPath is not on a file share; with -IncludeMac pass a \\server\share\... or smb:// path." }
     Write-Warning "--conn-string-file=$connPath is not a UNC path (\\server\share\...). It must exist at that exact path on every user's PC."
 }
-if (-not (Test-Path -LiteralPath $connPath -PathType Leaf)) {
+if ($connPath -and -not (Test-Path -LiteralPath $connPath -PathType Leaf)) {
     Write-Warning "Cannot read $connPath from this machine. Create it before users install the bundle."
 }
 
@@ -490,7 +529,7 @@ if (-not $SkipValidation) {
     Write-Step 'Starting the bundled server to list its tools'
     $dummy = '--conn-string=Server=bundle-check.invalid;Database=bundle_check;Connection Timeout=5'
     $stageFwd = $stage -replace '\\', '/'
-    $probe = @($finalArgs | Where-Object { $_ -notlike '--conn-string-file=*' } | ForEach-Object { $_.Replace($DirToken, $stageFwd) }) + $dummy
+    $probe = @($finalArgs | Where-Object { $_ -notlike '--conn-string-file=*' -and $_ -notlike '--conn-string=*' } | ForEach-Object { $_.Replace($DirToken, $stageFwd) }) + $dummy
     $tools = @(Get-ServerTools $exe $probe)
     if ($queryToolsSource) {
         $orig = @($probe | ForEach-Object { if ($_ -like '--query-tools=*') { "--query-tools=$queryToolsSource" } else { $_ } })
@@ -582,7 +621,11 @@ foreach ($a in $finalArgs) { Write-Host "      $a" }
 if ($IncludeMac) { Write-Host "    on macOS: --conn-string-file=$connSmb" }
 Write-Host ''
 Write-Host "Users install it by double-clicking the .mcpb (or Claude Desktop > Settings > Extensions)."
-Write-Host "Make sure $connPath holds the connection string and is readable by the users' group."
+if ($ConnString) {
+    Write-Host "Every user connects as their own Windows account: each needs read access in SQL Server."
+} else {
+    Write-Host "Make sure $connPath holds the connection string and is readable by the users' group."
+}
 if ($IncludeMac) {
     Write-Host 'Mac users: the share is mounted on first launch; without a saved keychain or Kerberos login, macOS asks them to sign in once.'
 }

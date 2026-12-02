@@ -1222,7 +1222,22 @@ itself). Run it from the repo:
 ```
 
 The result is `bundle\dist\schooltool-1.0.0.mcpb` (`bundle/dist/` is
-git-ignored). If the execution policy refuses the script, run it as
+git-ignored).
+
+When the database uses Windows authentication, the connection string carries no
+password, and it can go into the bundle itself instead of a file on a share:
+
+```powershell
+.\bundle\build-bundle.ps1 `
+  -Name sales -DisplayName Sales -Version 1.0.0 `
+  -ToolPrefix sales `
+  -QueryTools C:\path\to\sales-tools.yaml `
+  -ConnString 'server=sqlhost.example.local;database=Sales;trusted_connection=yes;encrypt=true'
+```
+
+See [A connection string in the bundle](#a-connection-string-in-the-bundle).
+
+If the execution policy refuses the script, run it as
 `powershell -ExecutionPolicy Bypass -File .\bundle\build-bundle.ps1 …`.
 
 | Parameter | Required | Meaning |
@@ -1230,7 +1245,8 @@ git-ignored). If the execution policy refuses the script, run it as
 | `-Name` | yes | Machine name of the bundle; the file is `<Name>-<Version>.mcpb` |
 | `-ToolPrefix` | yes | The server's `--tool-prefix` |
 | `-QueryTools` | yes | The root [tool file](#the-tool-file-yaml). It and every file it pulls in through `include:` are bundled |
-| `-ConnStringFile` | yes | Where users' machines read the connection string: a UNC path or the same file as `smb://`. See [The connection-string file](#the-connection-string-file) |
+| `-ConnStringFile` | one of these two | Where users' machines read the connection string: a UNC path or the same file as `smb://`. See [The connection-string file](#the-connection-string-file) |
+| `-ConnString` | one of these two | A Windows-authentication connection string to bake into the bundle. Refused if it carries a password, or with `-IncludeMac`. See [A connection string in the bundle](#a-connection-string-in-the-bundle) |
 | `-Version` | no | Semver, default `1.0.0`. Raise it for every build you hand out; installing a higher version replaces the old one |
 | `-DisplayName`, `-Description`, `-Author` | no | What Claude Desktop shows |
 | `-IconPath` | no | A square PNG |
@@ -1249,6 +1265,9 @@ The bundled server runs with:
 --query-tools=<bundled copy of -QueryTools> --query-tools-only  <-ExtraArgs>
 ```
 
+(`--conn-string=<-ConnString>` in place of `--conn-string-file` when you
+give `-ConnString`.)
+
 - **Only your tools.** `--query-tools-only` is always passed, so there is no
   `<prefix>_query` (model-written T-SQL, which can also read the system catalog)
   and no `<prefix>_get_metadata` / `<prefix>_list_metadata`. The model gets your
@@ -1257,7 +1276,8 @@ The bundled server runs with:
   the plot server's `--data-*`, the HTTP transport's `--http-*` and
   `--transport`; flags the script sets itself; and any value that is a local
   path, since users' PCs will not have it.
-- **No password.** The connection string is read from the share at run time.
+- **No password.** The connection string is read from the share at run time,
+  or, with `-ConnString`, is one that authenticates as the user.
   The build also fails if a bundled YAML file has a `connectionString:` with a
   password in it.
 - **Checked before packing.** The script starts the built server against a
@@ -1291,6 +1311,29 @@ the native form for each platform:
   PowerShell so `$` is not read as a variable.
 - **Users must be able to reach the file server**, on site or on VPN, on either
   platform.
+
+### A connection string in the bundle
+
+`-ConnString` writes `--conn-string=<value>` into the bundle's manifest instead
+of `--conn-string-file`. It is for **Windows (integrated) authentication**
+(`trusted_connection=yes`, `Integrated Security=SSPI`): the string then names
+only the server and database, and each user connects as their own Windows
+account. Anyone who has the `.mcpb` can read the string, which is why:
+
+- **A password is refused.** The build stops if the string has `password=` or
+  `pwd=`, or is a `sqlserver://user:password@...` URL. For a SQL login, use
+  `-ConnStringFile`.
+- **A string that does not ask for Windows authentication gets a warning**, since
+  users' PCs would then connect with whatever the string implies.
+- **Windows only.** `-ConnString` with `-IncludeMac` is refused: the server
+  authenticates with the user's Windows sign-in, which the Mac build does not
+  have.
+
+What it costs you: access is controlled in SQL Server, per user. Every user (or
+an AD group they are in) needs a login with read access, the same grants as
+[the least-privilege login](#2-create-a-least-privilege-login). And moving the
+database to another server means a new bundle, where with
+`-ConnStringFile` you edit one file on the share.
 
 ### macOS
 
