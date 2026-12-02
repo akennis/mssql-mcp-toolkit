@@ -139,6 +139,13 @@ type queryToolParam struct {
 	// FacultyID). The first entry is the column used when a bare @handle has
 	// none spelled like the parameter, and the one a refusal points to.
 	Accepts []string `json:"accepts,omitempty" yaml:"accepts,omitempty"`
+	// Values, when set, is the closed list of words a string parameter takes:
+	// a comma-separated value must consist of these words only (matched
+	// case-insensitively), and anything else is refused before the query runs
+	// with the list in the message. The list is also advertised in the
+	// parameter's schema description, so a model sees the choices up front. It
+	// suits a parameter that picks columns or levels, like a GroupBy.
+	Values []string `json:"values,omitempty" yaml:"values,omitempty"`
 
 	// shared is set by inheritSharedParams when the root file's
 	// `sharedParameters:` block describes a parameter of this name.
@@ -227,6 +234,14 @@ type queryToolSpec struct {
 	// buildServers); under stdio there is one stream and so one server, and
 	// the field has no effect.
 	Group string `json:"group,omitempty" yaml:"group,omitempty"`
+	// DropEmptyColumns lists result columns that are removed from the result
+	// when they are NULL in every row. It is for a statement whose shape
+	// depends on a parameter — a GroupBy that fills some level columns and
+	// leaves the rest NULL — so the reply carries only the columns the call
+	// asked for. Only the columns listed can be dropped: a column that is
+	// legitimately blank in every row (a figure not loaded yet) stays unless
+	// it is named here.
+	DropEmptyColumns []string `json:"dropEmptyColumns,omitempty" yaml:"dropEmptyColumns,omitempty"`
 
 	// format is OutputFormat parsed, filled in by validate.
 	format outputFormat
@@ -324,6 +339,9 @@ type queryToolFile struct {
 	// shared text goes into the server's initialize instructions once, instead
 	// of into every tool's schema. See queryToolNotes.
 	SharedParams []queryToolParam
+	// Lookups is the root file's `lookups:` block: code tables and rollups the
+	// decode tool joins onto a stored result. See lookups.go.
+	Lookups []*lookupSpec
 	// rewrite is applyGroupNaming's mention rewriter, kept so text rendered
 	// later for a particular server — the shared parameter notes — can have
 	// its tool mentions qualified the same way the descriptions were.
@@ -434,7 +452,11 @@ func parseQueryToolsFileAs(path string, reserved map[string]bool, callName strin
 	if err != nil {
 		return nil, fmt.Errorf("--query-tools: %w", err)
 	}
-	return &queryToolFile{Specs: specs, Groups: groups, SharedParams: shared, rewrite: rewrite}, nil
+	lookups, err := readLookups(path)
+	if err != nil {
+		return nil, fmt.Errorf("--query-tools: %w", err)
+	}
+	return &queryToolFile{Specs: specs, Groups: groups, SharedParams: shared, Lookups: lookups, rewrite: rewrite}, nil
 }
 
 // validateSharedParams checks the root file's `sharedParameters:` block and
@@ -552,9 +574,14 @@ func collectQueryToolsShared(path, inheritedGroup string, visiting map[string]bo
 			Include []string                   `yaml:"include"`
 			Tools   []*queryToolSpec           `yaml:"tools"`
 			Shared  []queryToolParam           `yaml:"sharedParameters"`
+			// Lookups is read by readLookups, from the root file only.
+			Lookups yaml.Node `yaml:"lookups"`
 		}
 		if err := dec.Decode(&wrapper); err != nil && !errors.Is(err, io.EOF) {
 			return nil, nil, nil, fmt.Errorf("--query-tools: reading %s: %w", path, err)
+		}
+		if wrapper.Lookups.Kind != 0 && inheritedGroup != "" {
+			return nil, nil, nil, fmt.Errorf("--query-tools: %s: `lookups:` belongs in the root file", path)
 		}
 		for name, g := range wrapper.Groups {
 			groupDefs[name] = g
@@ -1029,7 +1056,7 @@ func (s *queryToolSpec) validate(reserved, seen map[string]bool) error {
 		if strings.EqualFold(p.Name, requireSingleParamName) {
 			return fmt.Errorf("parameter %q: the name %q is reserved for record selection when `pickRecord: optional` is set", p.Name, requireSingleParamName)
 		}
-		if strings.EqualFold(p.Name, saveAsParamName) || strings.EqualFold(p.Name, allowPartialParamName) {
+		if strings.EqualFold(p.Name, saveAsParamName) || strings.EqualFold(p.Name, allowPartialParamName) || strings.EqualFold(p.Name, previewParamName) {
 			return fmt.Errorf("parameter %q: the name is reserved for stored results", p.Name)
 		}
 		low := strings.ToLower(p.Name)
@@ -1065,6 +1092,44 @@ func (s *queryToolSpec) validate(reserved, seen map[string]bool) error {
 		if p.batch && mustParamType(p.Type) != paramString {
 			return fmt.Errorf("parameter %q: batch applies to a string parameter holding a comma-separated list, not a %s", p.Name, mustParamType(p.Type))
 		}
+		if len(p.Values) > 0 {
+			if mustParamType(p.Type) != paramString {
+				return fmt.Errorf("parameter %q: values applies to a string parameter, not a %s", p.Name, mustParamType(p.Type))
+			}
+			if p.batch && !p.Literal {
+				return fmt.Errorf("parameter %q: values applies to a parameter typed by the caller; an id list that takes handles cannot also be a closed list", p.Name)
+			}
+			valSeen := map[string]bool{}
+			for j, v := range p.Values {
+				v = strings.TrimSpace(v)
+				switch {
+				case v == "":
+					return fmt.Errorf("parameter %q: values[%d] is empty", p.Name, j)
+				case strings.Contains(v, ","):
+					return fmt.Errorf("parameter %q: values[%d] %q contains a comma, which separates values", p.Name, j, v)
+				case valSeen[strings.ToLower(v)]:
+					return fmt.Errorf("parameter %q: value %q is listed more than once", p.Name, v)
+				}
+				valSeen[strings.ToLower(v)] = true
+				p.Values[j] = v
+			}
+		}
+	}
+
+	dropSeen := map[string]bool{}
+	for i, c := range s.DropEmptyColumns {
+		c = strings.TrimSpace(c)
+		switch {
+		case c == "":
+			return fmt.Errorf("dropEmptyColumns[%d] is empty", i)
+		case dropSeen[strings.ToLower(c)]:
+			return fmt.Errorf("dropEmptyColumns lists %q more than once", c)
+		}
+		dropSeen[strings.ToLower(c)] = true
+		s.DropEmptyColumns[i] = c
+	}
+	if len(s.DropEmptyColumns) > 0 && format == formatScalar {
+		return errors.New(`dropEmptyColumns applies to outputFormat "csv" and "md"`)
 	}
 
 	// requireAnyOf names declared parameters, each spelled as declared so the
@@ -1166,6 +1231,12 @@ const batchParamHint = "handle only."
 // and its shared text already says several may be given.
 func advertisedParamDescription(p queryToolParam) string {
 	d := p.Description
+	if len(p.Values) > 0 {
+		if d != "" && !strings.HasSuffix(d, ".") {
+			d += "."
+		}
+		d = strings.TrimSpace(d + " One or more of: " + strings.Join(p.Values, ", ") + ".")
+	}
 	switch {
 	case !p.batch || p.Literal:
 		return d
@@ -1177,9 +1248,27 @@ func advertisedParamDescription(p queryToolParam) string {
 	return d
 }
 
-func (s *queryToolSpec) inputSchema() *jsonschema.Schema {
+func (s *queryToolSpec) inputSchema() *jsonschema.Schema { return s.inputSchemaFor(false) }
+
+// storesResult reports whether a call to this tool stores its result under a
+// handle when stored results are on: a csv/md list, not a scalar and not a
+// tool that always reduces to one picked record.
+func (s *queryToolSpec) storesResult() bool {
+	return s.format != formatScalar && !s.PickRecord.always()
+}
+
+// previewParamDesc is the schema text of the Preview switch, on every tool
+// that stores its result.
+const previewParamDesc = "Rows to show in the reply: 0 = only the handle, columns and row count (the whole result is still stored); omit for the usual reply."
+
+// inputSchemaFor is inputSchema for a server with stored results on or off.
+// With them on, a tool that stores its result also advertises Preview: unlike
+// SaveAs and AllowPartial it is meant for every intermediate step of a chain,
+// so it is worth its place in each schema.
+func (s *queryToolSpec) inputSchemaFor(handles bool) *jsonschema.Schema {
 	schema := &jsonschema.Schema{Type: "object"}
-	if len(s.Parameters) == 0 && len(s.Columns) == 0 && !s.PickRecord.optional() {
+	preview := handles && s.storesResult()
+	if len(s.Parameters) == 0 && len(s.Columns) == 0 && !s.PickRecord.optional() && !preview {
 		return schema
 	}
 	schema.Properties = make(map[string]*jsonschema.Schema, len(s.Parameters)+2)
@@ -1213,6 +1302,9 @@ func (s *queryToolSpec) inputSchema() *jsonschema.Schema {
 			Type:        "boolean",
 			Description: "Set true when exactly one record is wanted; several matches are then put to the user to choose from.",
 		}
+	}
+	if preview {
+		schema.Properties[previewParamName] = &jsonschema.Schema{Type: "integer", Description: previewParamDesc}
 	}
 	schema.Required = required
 	// Reject any argument key beyond the ones declared above. Without this a
@@ -1296,7 +1388,7 @@ func registerQueryTools(server *mcp.Server, cfg *config, pool *connPool, specs [
 		server.AddTool(&mcp.Tool{
 			Name:        spec.Name,
 			Description: spec.Description,
-			InputSchema: spec.inputSchema(),
+			InputSchema: spec.inputSchemaFor(cfg.handlesOn()),
 			Annotations: &mcp.ToolAnnotations{
 				// These tools run a fixed statement the operator wrote; they are
 				// meant for reads, and the login they run as is expected to be
@@ -1428,6 +1520,7 @@ func handleQueryTool(ctx context.Context, cfg *config, pool *connPool, spec *que
 	if err != nil {
 		return toolErrorf("%v", withQuery(describeQueryError(qctx, cfg, err), spec.Query))
 	}
+	dropEmptyColumns(spec, res)
 
 	// The record a resolver returns is stored under a handle like any list, so
 	// the id it carries can reach the next tool as @handle.Column.
@@ -1483,6 +1576,10 @@ func handleStoredQueryTool(ctx context.Context, cfg *config, pool *connPool, spe
 		prov.Args[e.param] = e.ref.text()
 	}
 	label := cleanLabel(stringArg(args, saveAsParamName))
+	preview, err := previewArg(args)
+	if err != nil {
+		return toolErrorf("%v", err)
+	}
 
 	// The same call again (same tool, arguments and input handles) has the
 	// same rows, so hand back the handle already held instead of a copy.
@@ -1507,6 +1604,7 @@ func handleStoredQueryTool(ctx context.Context, cfg *config, pool *connPool, spe
 		if err != nil {
 			return toolErrorf("%v", err)
 		}
+		dropEmptyColumns(spec, res)
 		if len(cols) > 0 {
 			if cols, err = resolveColumns(cols, res.Columns, "in the result set"); err != nil {
 				return toolErrorf("%v", err)
@@ -1535,7 +1633,72 @@ func handleStoredQueryTool(ctx context.Context, cfg *config, pool *connPool, spe
 		pageSize:   pageSize,
 		pageNumber: pageNumber,
 		notes:      notes,
+		preview:    previewPtr(preview),
 	})
+}
+
+// dropEmptyColumns removes from res the spec's dropEmptyColumns columns that
+// are NULL (or blank text) in every row. A result with no rows keeps them:
+// with nothing to look at there is no telling which were asked for.
+func dropEmptyColumns(spec *queryToolSpec, res *queryResult) {
+	if len(spec.DropEmptyColumns) == 0 || res == nil || len(res.Rows) == 0 {
+		return
+	}
+	keepCols := res.Columns[:0:0]
+	var keepTypes []string
+	for i, c := range res.Columns {
+		if containsFold(spec.DropEmptyColumns, c) && columnEmpty(res.Rows, c) {
+			for _, row := range res.Rows {
+				delete(row, c)
+			}
+			continue
+		}
+		keepCols = append(keepCols, c)
+		if i < len(res.types) {
+			keepTypes = append(keepTypes, res.types[i])
+		}
+	}
+	res.Columns = keepCols
+	if res.types != nil {
+		res.types = keepTypes
+	}
+}
+
+// columnEmpty reports whether col is NULL or blank text in every row.
+func columnEmpty(rows []map[string]any, col string) bool {
+	for _, row := range rows {
+		switch v := row[col].(type) {
+		case nil:
+		case string:
+			if strings.TrimSpace(v) != "" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// previewArg reads the Preview switch: -1 when absent (the usual reply), else
+// the most rows the reply may show, 0 for none.
+func previewArg(args map[string]any) (int, error) {
+	v, ok := args[previewParamName]
+	if !ok || v == nil {
+		return -1, nil
+	}
+	if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
+		return -1, nil
+	}
+	conv, err := coerceParam(queryToolParam{Name: previewParamName, Type: "int"}, v)
+	if err != nil {
+		return 0, fmt.Errorf("parameter %q: %v", previewParamName, err)
+	}
+	n, _ := conv.(int64)
+	if n < 0 {
+		return 0, fmt.Errorf("parameter %q must be 0 or more (0 = handle, columns and row count only)", previewParamName)
+	}
+	return int(n), nil
 }
 
 // bindArgs turns a call's arguments into the named values bound to the
@@ -1606,7 +1769,7 @@ func knownArgNames(spec *queryToolSpec, handles bool) []string {
 	// The stored-result switches. Like Columns they are accepted without
 	// being in every schema; the initialize instructions describe them.
 	if handles && spec.format != formatScalar && !spec.PickRecord.always() {
-		names = append(names, saveAsParamName)
+		names = append(names, saveAsParamName, previewParamName)
 		if len(batchParamNames(spec)) > 0 {
 			names = append(names, allowPartialParamName)
 		}
@@ -1795,11 +1958,34 @@ func coerceParam(p queryToolParam, v any) (any, error) {
 		// compared to and makes SQL Server convert the column side instead.
 		return civil.DateOf(t), nil
 	default: // string
-		if s, ok := v.(string); ok {
-			return s, nil
+		s, ok := v.(string)
+		if !ok {
+			s = scalarString(v)
 		}
-		return scalarString(v), nil
+		if len(p.Values) > 0 {
+			if err := checkValues(p, s); err != nil {
+				return nil, err
+			}
+		}
+		return s, nil
 	}
+}
+
+// checkValues refuses a value of a `values:` parameter that holds a word not
+// on its list. Blank parts are ignored, as STRING_SPLIT callers trim them.
+func checkValues(p queryToolParam, s string) error {
+	var bad []string
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" || containsFold(p.Values, part) {
+			continue
+		}
+		bad = append(bad, fmt.Sprintf("%q", part))
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("%s is not one of the accepted values: %s (comma-separate several)", strings.Join(bad, ", "), strings.Join(p.Values, ", "))
+	}
+	return nil
 }
 
 // dateArgHint is how the initialize instructions state the accepted date

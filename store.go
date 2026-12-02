@@ -194,6 +194,9 @@ type userResults struct {
 	next  int
 	byID  map[string]*storedResult
 	bytes int
+	// calcs is the owner's most recent calc answers, so a number copied
+	// from one into the next calc can be recognised.
+	calcs []calcMemo
 }
 
 // resultStore holds every caller's stored results, bounded by row count per

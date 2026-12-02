@@ -684,6 +684,12 @@ func compileJoinOn(src string, left, right []string) ([]joinPair, error) {
 type aggItem struct {
 	sql, name string
 	typ       string // the SQL Server type min and max carry over from their column
+	// pct marks percent_of_total: sql is the group's sum, turned into a share
+	// of all the groups' sums by the caller.
+	pct bool
+	// sumOf is the column a sum, sum_if or percent_of_total adds up, so the
+	// caller can round a decimal column's sum back to its scale.
+	sumOf string
 }
 
 // compileAggregates parses "count() AS n, count_distinct(PersonID) AS
@@ -697,14 +703,14 @@ func compileAggregates(src string, cols []string, types map[string]string) ([]ag
 	for n := 1; ; n++ {
 		t := p.peek()
 		if t.kind != tokIdent || t.quoted {
-			return nil, nil, p.errorf("expected an aggregate (count, count_distinct, sum, avg, min, max, count_if, sum_if), found %s", t)
+			return nil, nil, p.errorf("expected an aggregate (count, count_distinct, sum, avg, min, max, count_if, sum_if, percent_of_total), found %s", t)
 		}
 		fn := strings.ToLower(t.text)
 		p.i++
 		if err := p.expectPunct("("); err != nil {
 			return nil, nil, err
 		}
-		if (fn == "sum_if" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max") && p.looksLikeCondition() {
+		if (fn == "sum_if" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" || fn == "percent_of_total") && p.looksLikeCondition() {
 			return nil, nil, p.errorf("%s takes a column name first%s; to count rows that match a condition use count_if(condition), e.g. count_if(Score >= 90) AS A", fn, map[bool]string{true: ", then a comma and the condition: sum_if(Col, condition)", false: ""}[fn == "sum_if"])
 		}
 		var item aggItem
@@ -737,6 +743,15 @@ func compileAggregates(src string, cols []string, types map[string]string) ([]ag
 			if fn == "min" || fn == "max" {
 				item.typ = types[c]
 			}
+			if fn == "sum" {
+				item.sumOf = c
+			}
+		case "percent_of_total", "pct_of_total":
+			c, err := p.column()
+			if err != nil {
+				return nil, nil, err
+			}
+			item = aggItem{sql: "SUM(" + quoteIdent(c) + ")", name: "pct_" + c, pct: true, sumOf: c}
 		case "count_if":
 			cond, err := p.predicate()
 			if err != nil {
@@ -755,9 +770,9 @@ func compileAggregates(src string, cols []string, types map[string]string) ([]ag
 			if err != nil {
 				return nil, nil, err
 			}
-			item = aggItem{sql: "COALESCE(SUM(CASE WHEN " + cond + " THEN " + quoteIdent(c) + " END), 0)", name: "sum_if_" + c}
+			item = aggItem{sql: "COALESCE(SUM(CASE WHEN " + cond + " THEN " + quoteIdent(c) + " END), 0)", name: "sum_if_" + c, sumOf: c}
 		default:
-			return nil, nil, fmt.Errorf("Aggregates: unknown aggregate %q (count, count_distinct, sum, avg, min, max, count_if, sum_if)", t.text)
+			return nil, nil, fmt.Errorf("Aggregates: unknown aggregate %q (count, count_distinct, sum, avg, min, max, count_if, sum_if, percent_of_total)", t.text)
 		}
 		if err := p.expectPunct(")"); err != nil {
 			return nil, nil, err
@@ -805,4 +820,286 @@ func (p *parser) looksLikeCondition() bool {
 	}
 	t := p.toks[p.i+1]
 	return t.kind == tokOp && t.text != "*"
+}
+
+// --- derived columns ---
+
+// derivedItem is one new column project's Add computes: its SQLite
+// expression and its name.
+type derivedItem struct {
+	sql, name string
+}
+
+// statResolver resolves @qx4.fn(Col[, arg]) and @qx4.row_count inside a
+// derived-column expression to a number, before the statement runs.
+type statResolver func(handle, fn, col string, arg float64, hasArg bool) (float64, error)
+
+// compileDerived parses project's Add: "expr AS Name, expr AS Name". An
+// expression is numbers, quoted strings, columns, + - * / and parentheses,
+// round(x[, n]), abs(x), coalesce(a, b, ...), percent(part, whole),
+// ratio(a, b), if(condition, then, else) with a filter-style condition, and
+// stored-result statistics written as in calc (@qx4.sum(Amount)), which are
+// worked out first and bound as numbers. Division is always real division,
+// and by zero gives NULL.
+func compileDerived(src string, cols []string, types map[string]string, resolve statResolver) ([]derivedItem, []any, error) {
+	p, err := newParser(src, "Add", cols, types)
+	if err != nil {
+		return nil, nil, err
+	}
+	var items []derivedItem
+	for {
+		e, err := p.arith(resolve)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !p.acceptKeyword("AS") {
+			return nil, nil, p.errorf("each Add expression needs AS and a name for the new column (Amount * 2 AS Doubled), found %s", p.peek())
+		}
+		name, err := p.alias()
+		if err != nil {
+			return nil, nil, err
+		}
+		items = append(items, derivedItem{sql: e, name: name})
+		if p.punct(",") {
+			p.i++
+			continue
+		}
+		break
+	}
+	if err := p.done(); err != nil {
+		return nil, nil, err
+	}
+	names := make([]selectItem, len(items))
+	for i, it := range items {
+		names[i] = selectItem{name: it.name}
+	}
+	return items, p.args, checkUniqueNames(names, "Add")
+}
+
+// arith is a sum of products.
+func (p *parser) arith(resolve statResolver) (string, error) {
+	left, err := p.arithTerm(resolve)
+	if err != nil {
+		return "", err
+	}
+	for {
+		t := p.peek()
+		if t.kind != tokOp || (t.text != "+" && t.text != "-") {
+			return left, nil
+		}
+		p.i++
+		right, err := p.arithTerm(resolve)
+		if err != nil {
+			return "", err
+		}
+		left = "(" + left + " " + t.text + " " + right + ")"
+	}
+}
+
+func (p *parser) arithTerm(resolve statResolver) (string, error) {
+	left, err := p.arithUnary(resolve)
+	if err != nil {
+		return "", err
+	}
+	for {
+		t := p.peek()
+		if t.kind != tokOp || (t.text != "*" && t.text != "/") {
+			return left, nil
+		}
+		p.i++
+		right, err := p.arithUnary(resolve)
+		if err != nil {
+			return "", err
+		}
+		if t.text == "/" {
+			left = "(CAST(" + left + " AS REAL) / NULLIF(" + right + ", 0))"
+		} else {
+			left = "(" + left + " * " + right + ")"
+		}
+	}
+}
+
+func (p *parser) arithUnary(resolve statResolver) (string, error) {
+	if t := p.peek(); t.kind == tokOp && t.text == "-" {
+		p.i++
+		inner, err := p.arithUnary(resolve)
+		if err != nil {
+			return "", err
+		}
+		return "(-" + inner + ")", nil
+	}
+	return p.arithPrimary(resolve)
+}
+
+// arithArgs reads a parenthesized, comma-separated argument list of n
+// expressions (min..max).
+func (p *parser) arithArgs(fn string, min, max int, resolve statResolver) ([]string, error) {
+	if err := p.expectPunct("("); err != nil {
+		return nil, err
+	}
+	var args []string
+	for {
+		a, err := p.arith(resolve)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, a)
+		if p.punct(",") {
+			p.i++
+			continue
+		}
+		break
+	}
+	if err := p.expectPunct(")"); err != nil {
+		return nil, err
+	}
+	if len(args) < min || (max > 0 && len(args) > max) {
+		return nil, fmt.Errorf("Add: %s takes %s argument(s), got %d", fn, map[bool]string{true: fmt.Sprint(min), false: fmt.Sprintf("%d to %d", min, max)}[min == max], len(args))
+	}
+	return args, nil
+}
+
+func (p *parser) arithPrimary(resolve statResolver) (string, error) {
+	t := p.peek()
+	switch {
+	case t.kind == tokPunct && t.text == "(":
+		p.i++
+		inner, err := p.arith(resolve)
+		if err != nil {
+			return "", err
+		}
+		if err := p.expectPunct(")"); err != nil {
+			return "", err
+		}
+		return "(" + inner + ")", nil
+	case t.kind == tokNumber || t.kind == tokString:
+		return p.literal()
+	case t.kind == tokHandle:
+		return p.handleStat(resolve)
+	case t.kind == tokIdent && !t.quoted && p.toks[p.i+1].kind == tokPunct && p.toks[p.i+1].text == "(":
+		fn := strings.ToLower(t.text)
+		p.i++
+		switch fn {
+		case "round":
+			args, err := p.arithArgs(fn, 1, 2, resolve)
+			if err != nil {
+				return "", err
+			}
+			if len(args) == 1 {
+				args = append(args, "0")
+			}
+			return "ROUND(" + args[0] + ", " + args[1] + ")", nil
+		case "abs":
+			args, err := p.arithArgs(fn, 1, 1, resolve)
+			if err != nil {
+				return "", err
+			}
+			return "ABS(" + args[0] + ")", nil
+		case "coalesce":
+			args, err := p.arithArgs(fn, 2, 0, resolve)
+			if err != nil {
+				return "", err
+			}
+			return "COALESCE(" + strings.Join(args, ", ") + ")", nil
+		case "percent":
+			args, err := p.arithArgs(fn, 2, 2, resolve)
+			if err != nil {
+				return "", err
+			}
+			return "(100.0 * " + args[0] + " / NULLIF(" + args[1] + ", 0))", nil
+		case "ratio":
+			args, err := p.arithArgs(fn, 2, 2, resolve)
+			if err != nil {
+				return "", err
+			}
+			return "(CAST(" + args[0] + " AS REAL) / NULLIF(" + args[1] + ", 0))", nil
+		case "if":
+			if err := p.expectPunct("("); err != nil {
+				return "", err
+			}
+			cond, err := p.predicate()
+			if err != nil {
+				return "", err
+			}
+			if err := p.expectPunct(","); err != nil {
+				return "", err
+			}
+			a, err := p.arith(resolve)
+			if err != nil {
+				return "", err
+			}
+			if err := p.expectPunct(","); err != nil {
+				return "", err
+			}
+			b, err := p.arith(resolve)
+			if err != nil {
+				return "", err
+			}
+			if err := p.expectPunct(")"); err != nil {
+				return "", err
+			}
+			return "(CASE WHEN " + cond + " THEN " + a + " ELSE " + b + " END)", nil
+		}
+		return "", fmt.Errorf("Add: unknown function %q (round, abs, coalesce, percent, ratio, if)", t.text)
+	case t.kind == tokIdent && (t.quoted || !reservedWords[strings.ToLower(t.text)]):
+		c, err := p.column()
+		if err != nil {
+			return "", err
+		}
+		return quoteIdent(c), nil
+	}
+	return "", p.errorf("expected a number, a column, a function or (, found %s", t)
+}
+
+// handleStat reads @qx4.row_count or @qx4.fn(Col[, n]) and binds its value.
+func (p *parser) handleStat(resolve statResolver) (string, error) {
+	h := p.next().text
+	if resolve == nil {
+		return "", p.errorf("@%s: stored-result statistics are not available here", h)
+	}
+	if err := p.expectPunct("."); err != nil {
+		return "", err
+	}
+	ft := p.next()
+	if ft.kind != tokIdent {
+		return "", p.errorf("expected a statistic after @%s. (sum, avg, count, row_count ...)", h)
+	}
+	fn := strings.ToLower(ft.text)
+	col, arg, hasArg := "", 0.0, false
+	if p.punct("(") {
+		p.i++
+		if !p.punct(")") {
+			ct := p.next()
+			if ct.kind != tokIdent {
+				return "", p.errorf("expected a column name in @%s.%s(...)", h, fn)
+			}
+			col = ct.text
+			if p.punct(",") {
+				p.i++
+				neg := false
+				if t := p.peek(); t.kind == tokOp && t.text == "-" {
+					p.i++
+					neg = true
+				}
+				nt := p.next()
+				f, err := strconv.ParseFloat(nt.text, 64)
+				if nt.kind != tokNumber || err != nil {
+					return "", p.errorf("expected a number in @%s.%s(...)", h, fn)
+				}
+				if neg {
+					f = -f
+				}
+				arg, hasArg = f, true
+			}
+		}
+		if err := p.expectPunct(")"); err != nil {
+			return "", err
+		}
+	}
+	v, err := resolve(h, fn, col, arg, hasArg)
+	if err != nil {
+		return "", fmt.Errorf("Add: @%s.%s: %w", h, fn, err)
+	}
+	p.args = append(p.args, v)
+	return "?", nil
 }

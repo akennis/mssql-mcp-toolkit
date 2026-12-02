@@ -176,6 +176,14 @@ type config struct {
 	// the parameters many tools take under one name, described once in the
 	// initialize instructions instead of on every tool. See queryToolNotes.
 	querySharedParams []queryToolParam
+	// lookups is the --query-tools file's `lookups:` block: code tables and
+	// reviewed rollup files the decode tool applies (see lookups.go).
+	// lookupCache holds the query lookups' rows for lookupTTL; lookupPool is
+	// the connection pool they load through, set when the servers are built.
+	lookups     []*lookupSpec
+	lookupTTL   time.Duration
+	lookupCache *lookupCache
+	lookupPool  *connPool
 	// queryToolRewrite qualifies tool mentions in text rendered per server
 	// after loading (the shared-parameter notes); nil without --query-tools.
 	queryToolRewrite mentionRewriter
@@ -376,6 +384,9 @@ func newServerFor(cfg *config, db *sql.DB, pool *connPool, build serverBuild) *m
 		pool = newConnPool(cfg, db)
 	}
 	cfg.ensureRuntime()
+	if cfg.lookupPool == nil {
+		cfg.lookupPool = pool
+	}
 	// loadConfig makes this unreachable. Getting here means a config was built
 	// in code without a prefix, and composing "_query" from it would hand
 	// every instance the same name again — the one failure this server is not
@@ -466,6 +477,7 @@ func newServerFor(cfg *config, db *sql.DB, pool *connPool, build serverBuild) *m
 		}
 		if build.operators {
 			registerOperatorTools(server, cfg, build.server)
+			registerLookupTools(server, cfg, pool, build.server)
 		}
 	}
 
@@ -765,6 +777,8 @@ func loadConfig(args []string) (*config, error) {
 		"how long a stored result is kept after it was last used")
 	fs.BoolVar(&cfg.calcSQL, "calc-sql", false,
 		"also expose calc_sql, which runs a read-only SQLite SELECT over stored results; off by default")
+	fs.DurationVar(&cfg.lookupTTL, "lookup-ttl", time.Hour,
+		"how long a lookup's rows, read from the database by a --query-tools `lookups:` query, are reused before they are read again")
 	dataAddr := fs.String("data-addr", "",
 		"a loopback address for the data listener, which serves stored results to a plot server through short-lived capability URLs; turns on <prefix>_data_url; needs --data-auth-token-file. Works under either transport: under stdio it is the one port this process opens")
 	dataTokenFile := fs.String("data-auth-token-file", "",
@@ -963,6 +977,7 @@ func loadConfig(args []string) (*config, error) {
 		cfg.queryTools = file.Specs
 		cfg.queryToolGroups = file.Groups
 		cfg.querySharedParams = file.SharedParams
+		cfg.lookups = file.Lookups
 		cfg.queryToolRewrite = file.rewrite
 	}
 	if cfg.queryToolsOnly && len(cfg.queryTools) == 0 {

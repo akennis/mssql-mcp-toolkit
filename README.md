@@ -317,6 +317,7 @@ not passing it.
 | `--result-store-ttl` | `2h` | How long a stored result lives after it was last used |
 | `--max-stored-cell-bytes` | `65536` (64 KiB) | Cap on a value kept in a stored result — what `show_field` can return. `0` = no limit |
 | `--display-cell-chars` | `200` | Longest value, in characters, a reply over a stored result shows; a longer one ends `…[+N chars, row R]` and `show_field` returns the rest. `0` = show whole |
+| `--lookup-ttl` | `1h` | How long a SQL [lookup](#lookups-decoding-codes-and-named-rollups)'s rows are reused before it is read again |
 | `--calc-sql` | `false` | Also expose `<prefix>_calc_sql`, a read-only SQLite `SELECT` over stored results |
 | `--data-addr` | *(none)* | Either transport: loopback address of the [data listener](#charts-data-urls-for-a-plot-server), e.g. `127.0.0.1:8091`. Turns on `<prefix>_data_url`. Needs `--result-store` and `--data-auth-token-file` |
 | `--data-auth-token-file` | *(none)* | File holding the bearer token the data listener takes. Must differ from `--http-auth-token-file`'s |
@@ -616,6 +617,7 @@ A file that defines no tools is a startup error.
 | `requireAnyOf` | no | Optional parameters of which a call must supply at least one non-blank value. See [`requireAnyOf`](#requireanyof) |
 | `requireHint` | no | Text appended to the `requireAnyOf` error: where to go when the question is wider than the filters the caller has |
 | `group` | no | Puts the tool on a logical server of its own. See [Tool groups](#tool-groups-one-server-per-domain) |
+| `dropEmptyColumns` | no | `csv`/`md` only: columns left out of the result when they are NULL or blank in every row. Lets one query serve several shapes, e.g. a `GroupBy` parameter whose unchosen levels come back NULL |
 
 `outputFormat` also accepts the aliases `markdown`, `md-table`, `table` (for `md`)
 and `scalar-value`, `value` (for `scalar`).
@@ -629,12 +631,13 @@ parameters and columns.
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `name` | yes | A SQL identifier, bound to `@name` in the query. Not `Columns`, `RequireSingle`, `SaveAs` or `AllowPartial` (reserved) |
+| `name` | yes | A SQL identifier, bound to `@name` in the query. Not `Columns`, `RequireSingle`, `SaveAs`, `AllowPartial` or `Preview` (reserved) |
 | `description` | no | Advertised to the model. May be blank on a parameter that `sharedParameters:` describes |
 | `type` | no | `string` (default), `int`, `number`, `bool`, `date`. Aliases: `integer`; `float`, `decimal`, `double`; `boolean`; `str`, `text`. A native value and the same value quoted as a string are both accepted |
 | `required` | no | Defaults to `true`. An absent optional parameter is bound as SQL `NULL` |
 | `batch` | no | Marks a comma-separated id list that also accepts `@handle.Column`. Inferred when the query passes the parameter to `STRING_SPLIT`; `false` opts out, `true` marks a list the query splits another way. `string` parameters only |
 | `literal` | no | On a batch parameter, also accept a typed-out comma list. Without it a batch parameter is handle-only: a literal value is refused before the query runs, so every id a tool joins on came from a stored result |
+| `values` | no | `string` parameters only: the accepted values. A call may pass several comma-separated; anything else is refused (case-insensitively) with the list, and the description advertises them. Not on a handle-only batch parameter |
 | `accepts` | no | On a batch parameter, the extra column names, besides one spelled like the parameter, that it takes as `@handle.Column`. Any other column is refused, which stops an id from one id space being passed where another is wanted. The first entry is the default column |
 
 Rules the loader enforces: a parameter the query never mentions as `@name` is an
@@ -1021,12 +1024,22 @@ handles, and never touches SQL Server:
 | `show_field` | Read the whole text of one value a reply showed cut (`…[+N chars, row R]`): `Handle`, `Row`, `Column`, and `Offset` to read on. On every server that carries `show` |
 | `set_union`, `set_intersect`, `set_difference` | Set logic over two or more handles (`Handle=qx3,qx5`) on a `Key` column list; the first handle's full rows come back (`Carry=false` for the key alone) |
 | `filter` | `Where`: `= <> < <= > >=`, `IN (…)`, `LIKE`, `BETWEEN`, `IS [NOT] NULL`, `AND`/`OR`/`NOT`, parentheses; `[Bracket Names]` for columns with spaces. A date column accepts the same dates as a date parameter, offsets included (`Birthdate <= '-15y'`), and a timestamp compared with a plain day compares by day |
-| `group_aggregate` | `By` columns; `Aggregates` from `count()`, `count(Col)`, `count_distinct`, `sum`, `avg`, `min`, `max`, `count_if(condition)`, `sum_if(Col, condition)`, each `AS name`; optional `Having` |
+| `group_aggregate` | `By` columns; `Aggregates` from `count()`, `count(Col)`, `count_distinct`, `sum`, `avg`, `min`, `max`, `count_if(condition)`, `sum_if(Col, condition)`, `percent_of_total(Col)` (each group's share of the groups returned), each `AS name`; optional `Having`; `Total=true` adds a last row labelled `Total`; `Rollup=<lookup>` decodes the handle first so `By` can name the lookup's columns. Sums are net (negative rows subtract) |
 | `join` | `inner`, `left`, `semi` or `anti` on `On` (`CustomerID`, or `Left = Right`); a join that would exceed the store's row limit is refused before it runs |
-| `project` | Keep and rename columns (`Col AS Name`), optionally `Distinct` |
+| `project` | Keep and rename columns (`Col AS Name`), optionally `Distinct`; `Add` computes new columns: `+ - * /`, `round`, `abs`, `coalesce`, `percent`, `ratio`, `if(cond, a, b)` and handle statistics (`@qx4.sum(Amount)`), e.g. `Add="round(percent(Amount, @qx7.sum(Amount)), 2) AS Pct"` |
 | `sort_limit` | `OrderBy` and `Limit`, for top-N questions |
-| `calc` | Arithmetic and statistics: `+ - * /`, `round`, `abs`, `min`, `max`, `percent(part, whole)`, `ratio`, `days_between('d1','d2')`, and `@qx4.row_count`, `@qx4.count(Col)`, `count_distinct`, `sum`, `avg`, `min`, `max`, `median`, `stdev`, `percentile(Col, p)`; several expressions separated by `;` |
+| `calc` | Arithmetic and statistics: `+ - * /`, `round`, `abs`, `min`, `max`, `percent(part, whole)`, `ratio`, `days_between('d1','d2')`, and `@qx4.value(Col, Row)` (one cell; `-1` is the last row), `@qx4.row_count`, `@qx4.count(Col)`, `count_distinct`, `sum`, `avg`, `min`, `max`, `median`, `stdev`, `percentile(Col, p)`; several expressions separated by `;`. A number of five or more significant digits that equals a value in one of the caller's stored results, or an earlier calc answer, is refused with the reference to write instead (models otherwise copy figures off replies); `AllowLiterals=true` accepts a number the user typed. `project Add` applies the same check |
 | `calc_sql` | Only with `--calc-sql`: one read-only SQLite `SELECT`/`WITH` over handles written `@qx4`, run in a private in-memory database holding only those handles |
+
+Every tool that creates a handle (query tools and operators) also takes
+**`Preview`**: `Preview=0` replies with the handle, its columns and the row
+count only, for a step whose rows the model need not read; `Preview=n` shows at
+most n rows. The whole result is stored either way.
+
+A sum of a decimal column (`group_aggregate`'s `sum`, `sum_if` and
+`percent_of_total`, and `calc`'s `@h.sum`) is rounded to the column's own scale,
+so cents add up exactly instead of carrying binary-float noise
+(255273307.23999995 for 255273307.24).
 
 A derived result's reply says where it came from (`from: qx3 = … → qx4 = …`).
 "Customers who ordered only Widgets" becomes: fetch the orders for the region's
@@ -1061,6 +1074,43 @@ operators go on the base server (`--http-addr`), and under stdio on the one
 server. Each server's initialize instructions explain handles and name the
 operators in the exact form the model calls them; under
 `--tool-call-name='{server}_{tool}'` that is `<label>_<prefix>_filter`.
+
+### Lookups: decoding codes and named rollups
+
+A root tool file may declare **lookups**: code tables the server joins onto a
+handle, so a model never guesses what a code means. Each is a read-only SQL
+query (read once, then reused for `--lookup-ttl`) or a CSV file kept under
+version control for a grouping the database does not hold.
+
+```yaml
+lookups:
+  object:
+    description: Local object code to its description and state object.
+    key: [FiscalYear, Fund, Object]      # context columns first, the code last
+    columns: [ObjectDesc, StateObject]   # what decode adds (default: every non-key column)
+    query: SELECT FiscalYear, Fund, Object, ObjectDesc, StateObject FROM dbo.ObjectCodes
+  budget_category:
+    description: Reviewed budget categories over state objects.
+    file: rollups/budget_category.csv    # relative to the root file
+    key: [Fund, StateObject]
+    matches: [StateObj]                  # other column names this lookup decodes
+```
+
+- A lookup's query takes no parameters and must pass the read-only check. A
+  file's first non-comment row is the header (`#` starts a comment); cells are
+  trimmed and an empty cell is NULL. A file with a repeated key is refused at
+  load.
+- `lookups:` belongs in the root file, not an included one.
+
+With lookups declared (and handles on), the operators server also carries:
+
+| Tool | What it does |
+| --- | --- |
+| `decode` | `Handle`, `Column`, optional `Lookup` (found from the column name when left out) and `Add`: a new handle with every row kept and the lookup's columns joined on. Codes with no match are listed as UNMAPPED; a code that becomes ambiguous because the handle lacks a context column (a fund, a year) is listed as AMBIGUOUS and left blank, never guessed. An added column whose name the handle already uses is renamed `<lookup>_<column>` |
+| `lookup` | Store a lookup's rows under a handle (`Search` narrows them), to review a mapping or join it |
+| `list_lookups` | Every lookup: name, description, key, columns, source |
+
+`group_aggregate Rollup=<lookup>` applies the same decode before grouping.
 
 ### Charts: data URLs for a plot server
 

@@ -40,6 +40,10 @@ const (
 const (
 	saveAsParamName       = "SaveAs"
 	allowPartialParamName = "AllowPartial"
+	// previewParamName is the switch every tool that stores a result takes:
+	// how many rows its reply shows, 0 for only the handle, its columns and
+	// the row count. See replyOpts.preview.
+	previewParamName = "Preview"
 )
 
 // ensureRuntime creates the process-wide result store and operator engine the
@@ -54,6 +58,9 @@ func (cfg *config) ensureRuntime() {
 	if cfg.calc == nil {
 		cfg.calc = newCalcEngine()
 		cfg.results.onEvict = cfg.calc.drop
+	}
+	if cfg.lookupCache == nil {
+		cfg.lookupCache = newLookupCache(cfg.lookupTTL)
 	}
 	if cfg.dataAddr != "" && cfg.dataCaps == nil {
 		cfg.dataCaps = newDataCapStore(cfg.dataURLTTL)
@@ -856,7 +863,8 @@ func provenanceArgs(args map[string]any) map[string]any {
 	for k, v := range args {
 		switch {
 		case strings.EqualFold(k, "PageSize"), strings.EqualFold(k, "PageNumber"),
-			k == columnsParamName, k == saveAsParamName, k == allowPartialParamName, k == requireSingleParamName:
+			k == columnsParamName, k == saveAsParamName, k == allowPartialParamName, k == requireSingleParamName,
+			k == previewParamName:
 			continue
 		}
 		out[k] = v
@@ -996,6 +1004,33 @@ type replyOpts struct {
 	profileOnly bool
 	// notes are extra notes (expansion checks, why there is no handle).
 	notes []string
+	// preview, when set, caps the rows shown at *preview. At 0 the reply is
+	// the handle line, the columns with their types and the notes: the shape
+	// of a chain's intermediate step, whose rows the caller does not need to
+	// read. The whole result is stored either way.
+	preview *int
+}
+
+// schemaLine is what a Preview=0 reply shows in place of rows: each column it
+// would have shown, with its type.
+func schemaLine(r *storedResult, cols []string) string {
+	parts := make([]string, len(cols))
+	for i, c := range cols {
+		t := r.typeOf(c)
+		if t == "" {
+			t = "?"
+		}
+		parts[i] = c + " " + strings.ToLower(t)
+	}
+	return "columns: " + strings.Join(parts, ", ") + "\n(rows not shown: Preview=0)\n"
+}
+
+// previewPtr is a Preview argument as replyOpts takes it: nil for absent (-1).
+func previewPtr(n int) *int {
+	if n < 0 {
+		return nil
+	}
+	return &n
 }
 
 // storedReply renders a stored (or, with an empty ID, unstored) result: the
@@ -1019,6 +1054,10 @@ func storedReply(cfg *config, r *storedResult, o replyOpts) (*mcp.CallToolResult
 	}
 	if !o.browse && total > inlineMaxRows {
 		end = min(end, start+sampleRows)
+	}
+	quiet := o.preview != nil && *o.preview == 0 && !o.profileOnly
+	if o.preview != nil {
+		end = min(end, start+*o.preview)
 	}
 	page := r.Rows[start:end]
 
@@ -1054,7 +1093,7 @@ func storedReply(cfg *config, r *storedResult, o replyOpts) (*mcp.CallToolResult
 	page = page[:kept]
 	end = start + kept
 
-	partial := !o.profileOnly && (start > 0 || end < total)
+	partial := !o.profileOnly && !quiet && (start > 0 || end < total)
 	if r.ID != "" && kept > 0 && cfg.handlesOn() {
 		cfg.results.markShown(r, start, end)
 	}
@@ -1092,8 +1131,11 @@ func storedReply(cfg *config, r *storedResult, o replyOpts) (*mcp.CallToolResult
 			fmt.Fprintf(&pre, "from: %s\n", strings.Join(append(append([]string{}, lines...), r.summary()), " → "))
 		}
 	}
+	if quiet {
+		pre.WriteString(schemaLine(r, cols))
+	}
 	var prof *resultProfile
-	if o.profileOnly || total > inlineMaxRows {
+	if !quiet && (o.profileOnly || total > inlineMaxRows) {
 		prof = buildProfile(r)
 		pre.WriteString(prof.text())
 	}
@@ -1114,7 +1156,7 @@ func storedReply(cfg *config, r *storedResult, o replyOpts) (*mcp.CallToolResult
 		// Every column is an id kept for @handle use: there is nothing to
 		// show but the count, which the handle line already gives.
 		notes = append(notes, "the rows hold only ids, kept for passing on as the handle line shows")
-	} else if !o.profileOnly {
+	} else if !o.profileOnly && !quiet {
 		if o.format == formatMD {
 			// A partial table ends with the trailer below, not a row count
 			// that reads like the size of the result.
@@ -1358,6 +1400,15 @@ func handleNotes(cfg *config, build serverBuild) string {
 	}
 	fmt.Fprintf(&b, "- Never count, compare, combine or compute over results yourself; the operators %s do it exactly: %s, %s, %s (set logic on a key column), %s, %s (conditions, counts per group, 'only X' checks), %s, %s, %s (joins, columns, top N) and %s (arithmetic, percentages, medians).\n",
 		place, op(opUnion), op(opIntersect), op(opDifference), op(opFilter), op(opGroup), op(opJoin), op(opProject), op(opSort), op(opCalc))
+	b.WriteString("- When a question can be answered by these operators over handles, use them; do not copy rows or numbers into Python or another code tool to filter, aggregate or compute. Replies show samples, and copied values are transcribed by you; the operators work on the whole stored result, exactly.\n")
+	fmt.Fprintf(&b, "- Give %s its inputs as references to stored values, never as numbers read off a reply: @qx4.value(Col, Row) for one cell (Row as the Row column shows), @qx4.sum(Col) and the other statistics for a column. A long number copied from a result or an earlier answer is refused with the reference to use.\n", op(opCalc))
+	if lists || build.operators {
+		b.WriteString("- For a step whose rows you do not need to read (an input to the next tool), pass Preview=0: the reply is just the handle, its columns and row count, and the whole result is still stored.\n")
+	}
+	if len(cfg.lookups) > 0 {
+		fmt.Fprintf(&b, "- Codes (objects, functions, funds ...) are decoded by %s from the database's own code tables and reviewed rollup files (%s lists them), never by guessing what a code means or inventing a grouping. %s can apply a lookup itself with Rollup=<lookup>.\n",
+			op(opDecode), op(opListLookups), op(opGroup))
+	}
 	if cfg.dataOn() && build.show {
 		plot := "the plot server's plot tool"
 		if cfg.dataPlotTool != "" {
@@ -1379,7 +1430,11 @@ func operatorsGroupInstructions(cfg *config, g *queryToolGroup, database string)
 		subject = database
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "This server works on results already fetched from %s by the sibling servers in your list. It never queries the database itself.\n", subject)
+	if hasQueryLookups(cfg) {
+		fmt.Fprintf(&b, "This server works on results already fetched from %s by the sibling servers in your list. It queries the database only to read the code tables its lookups decode with.\n", subject)
+	} else {
+		fmt.Fprintf(&b, "This server works on results already fetched from %s by the sibling servers in your list. It never queries the database itself.\n", subject)
+	}
 	if d := strings.TrimSpace(g.Description); d != "" {
 		b.WriteString(d)
 		if !strings.HasSuffix(d, ".") {
@@ -1498,4 +1553,14 @@ func handleQueryFor(ctx context.Context, cfg *config, db *sql.DB, req *mcp.CallT
 		text = pre.String() + "\n" + text
 	}
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, out, nil
+}
+
+// hasQueryLookups reports whether any lookup reads the database.
+func hasQueryLookups(cfg *config) bool {
+	for _, l := range cfg.lookups {
+		if l.File == "" {
+			return true
+		}
+	}
+	return false
 }

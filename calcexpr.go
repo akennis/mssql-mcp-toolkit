@@ -298,6 +298,28 @@ func columnStat(r *storedResult, fn, col string, arg float64, hasArg bool) (floa
 			}
 		}
 		return float64(len(seen)), nil
+	case "value":
+		// One cell: @qx4.value(Amount, 3) is row 3's Amount, counted from 0
+		// as the Row column shows; -1 is the last row.
+		if !hasArg || arg != math.Trunc(arg) {
+			return 0, fmt.Errorf("value takes a column and a row number: @%s.value(%s, 0) is the first row's %s", r.ID, c, c)
+		}
+		i := int(arg)
+		if i < 0 {
+			i += len(r.Rows)
+		}
+		if i < 0 || i >= len(r.Rows) {
+			return 0, fmt.Errorf("%s has rows 0 to %d; row %d does not exist", r.ID, len(r.Rows)-1, int(arg))
+		}
+		v := r.Rows[i][c]
+		if v == nil {
+			return 0, fmt.Errorf("%s.%s is empty at row %d", r.ID, c, i)
+		}
+		f, err := strconv.ParseFloat(strings.TrimSpace(scalarString(v)), 64)
+		if err != nil {
+			return 0, fmt.Errorf("%s.%s holds %q at row %d, which is not a number", r.ID, c, scalarString(v), i)
+		}
+		return f, nil
 	}
 	var xs []float64
 	for _, row := range r.Rows {
@@ -321,6 +343,12 @@ func columnStat(r *storedResult, fn, col string, arg float64, hasArg bool) (floa
 	}
 	switch fn {
 	case "sum":
+		// A decimal column's sum is exact at its own scale; float addition
+		// would leave 255273307.23999995 for 255273307.24.
+		if dataKind(r.typeOf(c), nil, "") == "decimal" {
+			p := math.Pow(10, float64(decimalScale(r, c)))
+			return math.Round(total*p) / p, nil
+		}
 		return total, nil
 	case "avg", "mean":
 		return total / float64(len(xs)), nil

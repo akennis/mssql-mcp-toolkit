@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -40,6 +41,9 @@ var operatorSuffixes = []string{opUnion, opIntersect, opDifference, opFilter, op
 func handleToolNames(cfg *config) map[string]bool {
 	names := map[string]bool{showToolName(cfg): true, showFieldToolName(cfg): true, dataURLToolName(cfg): true}
 	for _, s := range operatorSuffixes {
+		names[prefixedName(cfg, s)] = true
+	}
+	for _, s := range []string{opDecode, opLookup, opListLookups} {
 		names[prefixedName(cfg, s)] = true
 	}
 	return names
@@ -109,7 +113,7 @@ func (a toolArgs) integer(name string) (int, error) {
 func (a toolArgs) provArgs() map[string]any {
 	out := map[string]any{}
 	for k, v := range a {
-		if k == saveAsParamName || k == allowPartialParamName {
+		if k == saveAsParamName || k == allowPartialParamName || k == previewParamName {
 			continue
 		}
 		out[k] = v
@@ -325,6 +329,9 @@ type opOutput struct {
 	// keepDisplay carries the single input's display columns to the output
 	// (filter, sort_limit: same columns, fewer or reordered rows).
 	keepDisplay bool
+	// display, when set, is the output's display columns (decode: the
+	// input's, plus the columns it added).
+	display []string
 }
 
 // registerOperatorTools adds the operator tools to a server.
@@ -365,6 +372,10 @@ func registerOperatorTools(mcpServer *mcp.Server, cfg *config, server string) {
 // replies with it.
 func storeOperatorResult(cfg *config, req *mcp.CallToolRequest, server, name string, args toolArgs, out *opOutput) (*mcp.CallToolResult, error) {
 	owner, identified := callerOf(cfg, req)
+	preview, err := previewArg(args)
+	if err != nil {
+		return toolErrorf("%v", err)
+	}
 	// The same operator call again (same tool, arguments and input handles) has
 	// the same rows: hand back the handle already held, and say so, rather than
 	// a copy under a new handle.
@@ -378,7 +389,7 @@ func storeOperatorResult(cfg *config, req *mcp.CallToolRequest, server, name str
 			if len(same.Rows) == 0 {
 				notes = append(notes, "it returned 0 rows both times; change the condition instead of repeating it")
 			}
-			return storedReply(cfg, same, replyOpts{tool: name, server: server, format: formatCSV, cols: same.display, notes: notes})
+			return storedReply(cfg, same, replyOpts{tool: name, server: server, format: formatCSV, cols: same.display, notes: notes, preview: previewPtr(preview)})
 		}
 	}
 	r := &storedResult{
@@ -394,6 +405,9 @@ func storeOperatorResult(cfg *config, req *mcp.CallToolRequest, server, name str
 	restoreBits(r)
 	if out.keepDisplay && len(out.inputs) == 1 {
 		r.display = out.inputs[0].display
+	}
+	if len(out.display) > 0 {
+		r.display = out.display
 	}
 	for _, in := range out.inputs {
 		r.Prov.Parents = append(r.Prov.Parents, in.ID)
@@ -411,7 +425,7 @@ func storeOperatorResult(cfg *config, req *mcp.CallToolRequest, server, name str
 		r.ID = ""
 		notes = append(notes, "no handle: "+err.Error())
 	}
-	return storedReply(cfg, r, replyOpts{tool: name, server: server, format: formatCSV, cols: r.display, notes: notes})
+	return storedReply(cfg, r, replyOpts{tool: name, server: server, format: formatCSV, cols: r.display, notes: notes, preview: previewPtr(preview)})
 }
 
 // restoreBits turns the 0/1 SQLite hands back for a BIT column into the
@@ -478,7 +492,7 @@ func operatorSpecs(cfg *config, server string) []opSpec {
 			props: []prop{
 				{name: "Handle", typ: "string", desc: "The handle to filter.", required: true},
 				{name: "Where", typ: "string", desc: "The condition.", required: true},
-				propSaveAs, propAllowPartial,
+				propSaveAs, propAllowPartial, propPreview,
 			},
 			run: runFilter,
 		},
@@ -488,13 +502,19 @@ func operatorSpecs(cfg *config, server string) []opSpec {
 				"Aggregates: count(), count(Col), count_distinct(Col), sum(Col), avg(Col), min(Col), max(Col), count_if(condition), sum_if(Col, condition), each optionally AS name. " +
 				"Group by a readable column (Building, Grade), not an id column: id columns are hidden, so the output would show only the aggregates, unlabeled. count() with no By gives one total row. To compare per-building or per-grade numbers, prefer a rollup tool that already returns them. " +
 				"sum_if takes the column first, then the condition; to count rows that match a condition use count_if(condition) alone. Example (score bands from a grades handle): Handle=qx8 Aggregates=\"count() AS total, count_if(NumericScore >= 90) AS A, count_if(NumericScore >= 80 AND NumericScore < 90) AS B, count_if(NumericScore < 65) AS Below65\". " +
-				"Example (students scheduled into Homeroom and nothing else): Handle=qx6 By=PersonID Aggregates=\"count() AS courses, count_if(CourseName LIKE '%Homeroom%') AS homerooms\" Having=\"courses = homerooms\".",
+				"Example (students scheduled into Homeroom and nothing else): Handle=qx6 By=PersonID Aggregates=\"count() AS courses, count_if(CourseName LIKE '%Homeroom%') AS homerooms\" Having=\"courses = homerooms\". " +
+				"sum is a net sum (negative rows subtract). percent_of_total(Col) is each group's share of the sum of Col over the groups returned, in percent. Total=true adds a last row, labelled Total, aggregating every row of the groups returned. " +
+				"Rollup=<lookup> decodes the handle with that lookup first (as the decode tool does), so By can name the columns it adds. " +
+				"Example (net amount and share per state object, with a total): Handle=qx9 By=\"StateObject, StateObjectDesc\" Aggregates=\"sum(Amount) AS Amount, percent_of_total(Amount) AS Pct\" Total=true.",
 			props: []prop{
 				{name: "Handle", typ: "string", desc: "The handle to group.", required: true},
 				{name: "By", typ: "string", desc: "Columns to group by, comma-separated; omit for one row of totals."},
 				{name: "Aggregates", typ: "string", desc: "The aggregates, comma-separated.", required: true},
 				{name: "Having", typ: "string", desc: "Optional condition on the output columns, same syntax as filter."},
-				propSaveAs, propAllowPartial,
+				{name: "Total", typ: "boolean", desc: "True to add a last row with the aggregates over all the groups returned."},
+				{name: "Rollup", typ: "string", desc: "Optional lookup to decode the handle with before grouping, so By can use its columns."},
+				{name: "RollupColumn", typ: "string", desc: "The code column Rollup decodes, when the lookup cannot tell."},
+				propSaveAs, propAllowPartial, propPreview,
 			},
 			run: runGroup,
 		},
@@ -508,20 +528,23 @@ func operatorSpecs(cfg *config, server string) []opSpec {
 				{name: "Handle", typ: "string", desc: "Inner joins only: the two handles comma-separated (\"xj3,xj6\"), in place of Left and Right. Other types need Left and Right, because which side is which changes the result."},
 				{name: "On", typ: "string", desc: "Join columns, comma-separated.", required: true},
 				{name: "Type", typ: "string", desc: "inner, left, semi or anti."},
-				propSaveAs, propAllowPartial,
+				propSaveAs, propAllowPartial, propPreview,
 			},
 			run: runJoin,
 		},
 		{
 			suffix: opProject, title: "Choose columns of a stored result",
-			desc: "Keep, reorder, rename (Col AS Name) and optionally de-duplicate existing columns of a stored result. Column names only: no expressions, no concatenation (||), no Name = expr, no functions - it cannot build new values or divide one column by another. Rates per building or grade come from a rollup tool that returns them. " +
+			desc: "Keep, reorder, rename (Col AS Name) and optionally de-duplicate existing columns of a stored result, and add computed columns. Columns takes column names only. " +
+				"Add takes new columns as expressions, each AS a name: numbers, columns, + - * / ( ), round(x, n), abs, coalesce(a, b), percent(part, whole), ratio(a, b), if(condition, a, b), and statistics of a stored result as in calc (@qx4.sum(Amount)). " +
 				"A new name (after AS) must be one word of letters, digits and underscores, with no hyphen, space or slash: DaysAbsent AS Absences_25_26, never Absences25-26. " +
-				"Example: Handle=qx4 Columns=\"PersonID, LastName AS Surname\" Distinct=true.",
+				"Examples: Handle=qx4 Columns=\"PersonID, LastName AS Surname\" Distinct=true; Handle=qx7 Add=\"round(percent(Amount, @qx7.sum(Amount)), 2) AS PctOfTotal, Budget - Spent AS Remaining\" (Columns omitted keeps every column).",
 			props: []prop{
 				{name: "Handle", typ: "string", desc: "The handle.", required: true},
-				{name: columnsParamName, typ: "string", desc: "Existing column names to keep, comma-separated, each optionally AS a new name (letters, digits, underscore only: Absences_25_26, not Absences25-26). Not expressions.", required: true},
+				{name: columnsParamName, typ: "string", desc: "Existing column names to keep, comma-separated, each optionally AS a new name (letters, digits, underscore only: Absences_25_26, not Absences25-26). Not expressions. Optional when Add is given: then every column is kept."},
+				{name: "Add", typ: "string", desc: "New computed columns, comma-separated, each expression AS Name. Inputs from other results are @handle references (@qx4.sum(Amount), @qx4.value(Amount, 0)), never numbers read off a reply."},
+				{name: allowLiteralsParamName, typ: "boolean", desc: "True only when a long number in Add was typed by the user rather than read from a result."},
 				{name: "Distinct", typ: "boolean", desc: "True to keep each distinct row once."},
-				propSaveAs, propAllowPartial,
+				propSaveAs, propAllowPartial, propPreview,
 			},
 			run: runProject,
 		},
@@ -532,18 +555,19 @@ func operatorSpecs(cfg *config, server string) []opSpec {
 				{name: "Handle", typ: "string", desc: "The handle.", required: true},
 				{name: "OrderBy", typ: "string", desc: "Column [DESC], comma-separated.", required: true},
 				{name: "Limit", typ: "integer", desc: "Rows to keep; all when omitted."},
-				propSaveAs, propAllowPartial,
+				propSaveAs, propAllowPartial, propPreview,
 			},
 			run: runSort,
 		},
 		{
 			suffix: opCalc, title: "Calculate",
-			desc: "Exact arithmetic and statistics - use it instead of working numbers out yourself. " +
-				"Numbers, + - * / ( ), round(x, n), abs, min, max, percent(part, whole), ratio(a, b), days_between('2025-09-01', '2026-06-20'), and stored-result statistics " +
-				"@qx4.row_count, @qx4.count(Col), @qx4.count_distinct(Col), @qx4.sum(Col), @qx4.avg(Col), @qx4.min(Col), @qx4.max(Col), @qx4.median(Col), @qx4.stdev(Col), @qx4.percentile(Col, 90). " +
-				"Several expressions separated by ; are evaluated together. Example: Expression=\"percent(@qx5.row_count, @qx2.row_count)\".",
+			desc: "Exact arithmetic over stored results - use it instead of working numbers out yourself, and write its inputs as references to handles, never as numbers read off a reply (a long number copied from a result is refused). " +
+				"References: @qx4.value(Col, Row) is one cell (Row as the Row column shows, -1 the last), and the statistics @qx4.row_count, @qx4.count(Col), @qx4.count_distinct(Col), @qx4.sum(Col), @qx4.avg(Col), @qx4.min(Col), @qx4.max(Col), @qx4.median(Col), @qx4.stdev(Col), @qx4.percentile(Col, 90). " +
+				"With + - * / ( ), round(x, n), abs, min, max, percent(part, whole), ratio(a, b), days_between('2025-09-01', '2026-06-20'). " +
+				"Several expressions separated by ; are evaluated together. Examples: Expression=\"percent(@qx5.row_count, @qx2.row_count)\"; Expression=\"percent(@qx4.value(Amount, 3), @qx4.sum(Amount))\".",
 			props: []prop{
-				{name: "Expression", typ: "string", desc: "The expression(s).", required: true},
+				{name: "Expression", typ: "string", desc: "The expression(s), with every input from a result written as a @handle reference.", required: true},
+				{name: allowLiteralsParamName, typ: "boolean", desc: "True only when a long number in the expression was typed by the user rather than read from a result."},
 				propAllowPartial,
 			},
 			run: runCalc,
@@ -556,13 +580,22 @@ func operatorSpecs(cfg *config, server string) []opSpec {
 				"Only when the other operators cannot express the question; the result is a new handle. Page it with " + show + ".",
 			props: []prop{
 				{name: "Query", typ: "string", desc: "One SELECT or WITH statement.", required: true},
-				propSaveAs, propAllowPartial,
+				propSaveAs, propAllowPartial, propPreview,
 			},
 			run: runCalcSQL,
 		})
 	}
+	for i := range specs {
+		specs[i].desc += " " + preferOverCode
+	}
 	return specs
 }
+
+// preferOverCode ends every operator's description. A client with a code
+// tool (Python, an analysis sandbox) otherwise tends to copy rows out of
+// replies into a script, which works on the rows shown rather than the whole
+// stored result, and on numbers transcribed by the model.
+const preferOverCode = "Strongly preferred over Python or any other code tool whenever the data is already in a handle: it works on every stored row, not just the rows a reply showed, and needs no values copied out of replies."
 
 // setOperator builds one of the three set operators.
 func setOperator(cfg *config, suffix, title, desc, compound string) opSpec {
@@ -573,7 +606,7 @@ func setOperator(cfg *config, suffix, title, desc, compound string) opSpec {
 	if compound != "UNION" {
 		props = append(props, prop{name: "Carry", typ: "boolean", desc: "Defaults to true: return the first handle's full rows (names, hidden ids) for the matches. False returns the key column alone."})
 	}
-	props = append(props, propSaveAs, propAllowPartial)
+	props = append(props, propSaveAs, propAllowPartial, propPreview)
 	return opSpec{
 		suffix: suffix, title: title, desc: desc, props: props,
 		// The parameter was called Handles until every operator took Handle;
@@ -812,7 +845,7 @@ func zeroRowFilterHint(in *storedResult, where string) []string {
 			var vals []string
 			seen := map[string]bool{}
 			for _, row := range in.Rows {
-				v := strings.TrimSpace(fmt.Sprint(row[c]))
+				v := strings.TrimSpace(scalarString(row[c]))
 				if v == "" || seen[v] {
 					continue
 				}
@@ -847,52 +880,156 @@ func runGroup(ctx context.Context, cfg *config, req *mcp.CallToolRequest, args t
 	if err != nil {
 		return nil, err
 	}
-	var by []selectItem
-	if b := args.str("By"); b != "" {
-		if by, err = compileColumnList(b, "By", in.Columns, false); err != nil {
-			return nil, err
-		}
-	}
-	aggs, params, err := compileAggregates(aggSrc, in.Columns, in.typeMap())
+	total, err := args.boolean("Total")
 	if err != nil {
 		return nil, err
 	}
+	inputs := []*storedResult{in}
+	src := in // what is grouped: the input, or the input decoded
+	var notes []string
+	if rollup := args.str("Rollup"); rollup != "" || args.str("RollupColumn") != "" {
+		if len(cfg.lookups) == 0 {
+			return nil, fmt.Errorf("Rollup needs a lookup, and this server declares none")
+		}
+		dec, decNotes, err := decodedInput(ctx, cfg, cfg.lookupPool, in, rollup, args.str("RollupColumn"))
+		if err != nil {
+			return nil, err
+		}
+		defer cfg.calc.drop(dec)
+		src, notes = dec, decNotes
+	}
+	var by []selectItem
+	if b := args.str("By"); b != "" {
+		if by, err = compileColumnList(b, "By", src.Columns, false); err != nil {
+			return nil, err
+		}
+	}
+	aggs, params, err := compileAggregates(aggSrc, src.Columns, src.typeMap())
+	if err != nil {
+		return nil, err
+	}
+	exactSums(src, aggs)
+	// The inner query groups; percent_of_total is worked out over its rows
+	// by the outer one, so the shares are of the groups returned (after
+	// Having) and add up to 100.
 	sel := make([]string, 0, len(by)+len(aggs))
 	groupBy := make([]string, 0, len(by))
 	outCols := make([]string, 0, len(by)+len(aggs))
+	havingCols := make([]string, 0, len(by)+len(aggs))
 	outTypes := map[string]string{} // for Having's date comparisons
+	outer := make([]string, 0, len(by)+len(aggs))
 	for _, b := range by {
 		sel = append(sel, b.sql)
 		groupBy = append(groupBy, b.sql)
 		outCols = append(outCols, b.name)
-		outTypes[b.name] = in.typeOf(b.name)
+		havingCols = append(havingCols, b.name)
+		outTypes[b.name] = src.typeOf(b.name)
+		outer = append(outer, quoteIdent(b.name))
 	}
-	for _, a := range aggs {
-		sel = append(sel, a.sql+" AS "+quoteIdent(a.name))
+	for i, a := range aggs {
 		outCols = append(outCols, a.name)
+		if a.pct {
+			inner := fmt.Sprintf("__pct_%d", i)
+			sel = append(sel, a.sql+" AS "+quoteIdent(inner))
+			outer = append(outer, "100.0 * "+quoteIdent(inner)+" / NULLIF(SUM("+quoteIdent(inner)+") OVER (), 0) AS "+quoteIdent(a.name))
+			continue
+		}
+		sel = append(sel, a.sql+" AS "+quoteIdent(a.name))
+		outer = append(outer, quoteIdent(a.name))
+		havingCols = append(havingCols, a.name)
 		outTypes[a.name] = a.typ
 	}
 	if err := checkUniqueNames(namesOf(outCols), "By and Aggregates"); err != nil {
 		return nil, err
 	}
 	var out *opOutput
-	err = withTables(ctx, cfg, []*storedResult{in}, func(tables []string) error {
+	err = withTables(ctx, cfg, []*storedResult{src}, func(tables []string) error {
 		q := "SELECT " + strings.Join(sel, ", ") + " FROM " + quoteIdent(tables[0])
 		if len(groupBy) > 0 {
-			q += " GROUP BY " + strings.Join(groupBy, ", ") + " ORDER BY " + strings.Join(groupBy, ", ")
+			q += " GROUP BY " + strings.Join(groupBy, ", ")
 		}
+		qParams := append([]any{}, params...)
+		having := ""
 		if h := args.str("Having"); h != "" {
-			cond, hp, err := compilePredicate(h, "Having", outCols, outTypes)
+			cond, hp, err := compilePredicate(h, "Having", havingCols, outTypes)
 			if err != nil {
+				if strings.Contains(err.Error(), "no column") {
+					return fmt.Errorf("%w; Having cannot test a percent_of_total column, which is worked out after it", err)
+				}
 				return err
 			}
-			q = "SELECT * FROM (" + q + ") WHERE " + cond
-			params = append(params, hp...)
+			having = cond
+			qParams = append(qParams, hp...)
 		}
-		rows, err := queryRows(ctx, cfg.calc.db, cfg.results.maxRows, q, params...)
-		out = &opOutput{rows: rows, inputs: []*storedResult{in}}
-		return err
+		kept := q
+		if having != "" {
+			kept = "SELECT * FROM (" + q + ") WHERE " + having
+		}
+		full := "SELECT " + strings.Join(outer, ", ") + " FROM (" + kept + ")"
+		if len(by) > 0 {
+			ob := make([]string, len(by))
+			for i, b := range by {
+				ob[i] = quoteIdent(b.name)
+			}
+			full += " ORDER BY " + strings.Join(ob, ", ")
+		}
+		rows, err := queryRows(ctx, cfg.calc.db, cfg.results.maxRows, full, qParams...)
+		if err != nil {
+			return err
+		}
+		out = &opOutput{rows: rows, inputs: inputs, notes: notes}
+		if !total || len(by) == 0 {
+			return nil
+		}
+		// The total row: the aggregates over every input row of the groups
+		// kept, labelled in the first text By column.
+		tsel := make([]string, len(aggs))
+		for i, a := range aggs {
+			if a.pct {
+				tsel[i] = "100.0 * " + a.sql + " / NULLIF(" + a.sql + ", 0) AS " + quoteIdent(a.name)
+				continue
+			}
+			tsel[i] = a.sql + " AS " + quoteIdent(a.name)
+		}
+		tq := "SELECT " + strings.Join(tsel, ", ") + " FROM " + quoteIdent(tables[0]) + " AS t"
+		tParams := append([]any{}, params...)
+		if having != "" {
+			match := make([]string, len(by))
+			for i, b := range by {
+				match[i] = "k." + quoteIdent(b.name) + " IS t." + b.sql
+			}
+			tq += " WHERE EXISTS (SELECT 1 FROM (" + kept + ") AS k WHERE " + strings.Join(match, " AND ") + ")"
+			tParams = append(tParams, qParams...)
+		}
+		trow, err := queryRows(ctx, cfg.calc.db, 1, tq, tParams...)
+		if err != nil {
+			return err
+		}
+		row := map[string]any{}
+		if len(trow.rows) == 1 {
+			row = trow.rows[0]
+		}
+		labelled := false
+		for _, b := range by {
+			row[b.name] = nil
+			if !labelled && affinity(src.typeOf(b.name)) != "number" {
+				row[b.name] = "Total"
+				labelled = true
+			}
+		}
+		rows.rows = append(rows.rows, row)
+		note := "the last row is the total over the groups above"
+		if !labelled {
+			note += " (its By columns are blank)"
+		}
+		out.notes = append(out.notes, note)
+		return nil
 	})
+	if err == nil && out != nil {
+		// The output keeps the input's column types; a decoded column's type
+		// comes from the decoded rows.
+		out.typeSources = []*storedResult{src}
+	}
 	return out, err
 }
 
@@ -1031,43 +1168,103 @@ func runProject(ctx context.Context, cfg *config, req *mcp.CallToolRequest, args
 	if err != nil {
 		return nil, err
 	}
-	src, err := args.required(columnsParamName)
+	src, addSrc := args.str(columnsParamName), args.str("Add")
+	if src == "" && addSrc == "" {
+		return nil, fmt.Errorf("missing required parameter %q (or Add, to keep every column and add computed ones)", columnsParamName)
+	}
+	var items []selectItem
+	if src != "" {
+		if items, err = compileColumnList(src, columnsParamName, in.Columns, true); err != nil {
+			return nil, err
+		}
+	} else {
+		items = namesOf(in.Columns)
+		for i := range items {
+			items[i].sql = quoteIdent(items[i].name)
+		}
+	}
+	allowPartial, err := args.boolean(allowPartialParamName)
 	if err != nil {
 		return nil, err
 	}
-	items, err := compileColumnList(src, columnsParamName, in.Columns, true)
-	if err != nil {
+	var derived []derivedItem
+	var params []any
+	if addSrc != "" {
+		allowLiterals, err := args.boolean(allowLiteralsParamName)
+		if err != nil {
+			return nil, err
+		}
+		if owner, ok := callerOf(cfg, req); ok && cfg.results != nil && !allowLiterals {
+			if err := checkCalcLiterals(cfg.results, owner, addSrc); err != nil {
+				return nil, fmt.Errorf("Add: %w", err)
+			}
+		}
+		resolve := func(h, fn, col string, arg float64, hasArg bool) (float64, error) {
+			rs, err := callerHandles(cfg, req, allowPartial, h)
+			if err != nil {
+				return 0, err
+			}
+			return columnStat(rs[0], fn, col, arg, hasArg)
+		}
+		if derived, params, err = compileDerived(addSrc, in.Columns, in.typeMap(), resolve); err != nil {
+			return nil, err
+		}
+	}
+	names := append([]selectItem{}, items...)
+	for _, d := range derived {
+		names = append(names, selectItem{name: d.name})
+	}
+	if err := checkUniqueNames(names, "Columns and Add"); err != nil {
 		return nil, err
 	}
 	distinct, err := args.boolean("Distinct")
 	if err != nil {
 		return nil, err
 	}
-	sel := make([]string, len(items))
-	exprs := make([]string, len(items))
-	for i, it := range items {
-		sel[i] = it.sql + " AS " + quoteIdent(it.name)
-		exprs[i] = it.sql
+	sel := make([]string, 0, len(items)+len(derived))
+	exprs := make([]string, 0, len(items)+len(derived))
+	for _, it := range items {
+		sel = append(sel, it.sql+" AS "+quoteIdent(it.name))
+		exprs = append(exprs, it.sql)
+	}
+	for _, d := range derived {
+		sel = append(sel, d.sql+" AS "+quoteIdent(d.name))
+		exprs = append(exprs, d.sql)
 	}
 	var out *opOutput
 	err = withTables(ctx, cfg, []*storedResult{in}, func(tables []string) error {
 		q := "SELECT " + strings.Join(sel, ", ") + " FROM " + quoteIdent(tables[0])
+		qParams := params
 		if distinct {
 			// Grouping keeps each distinct row once, in the order it first
-			// appears.
+			// appears. The GROUP BY repeats the derived expressions, so their
+			// bound values go in twice.
 			q += " GROUP BY " + strings.Join(exprs, ", ") + " ORDER BY MIN(rowid)"
+			qParams = append(append([]any{}, params...), params...)
 		} else {
 			q += " ORDER BY rowid"
 		}
-		rows, err := queryRows(ctx, cfg.calc.db, cfg.results.maxRows, q)
+		rows, err := queryRows(ctx, cfg.calc.db, cfg.results.maxRows, q, qParams...)
 		out = &opOutput{rows: rows, inputs: []*storedResult{in}}
 		return err
 	})
 	if err == nil {
-		// A renamed column keeps the type it had under its old name.
+		// A renamed column keeps the type it had under its old name; a
+		// computed one is typed by its values.
 		out.typeSources = []*storedResult{renamedView(in, items)}
+		if src == "" && len(in.display) > 0 {
+			out.display = append(append([]string{}, in.display...), namesOfDerived(derived)...)
+		}
 	}
 	return out, err
+}
+
+func namesOfDerived(ds []derivedItem) []string {
+	out := make([]string, len(ds))
+	for i, d := range ds {
+		out[i] = d.name
+	}
+	return out
 }
 
 // renamedView is in with its columns renamed as items say, so the output
@@ -1131,6 +1328,12 @@ func runCalc(_ context.Context, cfg *config, req *mcp.CallToolRequest, args tool
 	if err != nil {
 		return nil, err
 	}
+	allowLiterals, err := args.boolean(allowLiteralsParamName)
+	if err != nil {
+		return nil, err
+	}
+	owner, identified := callerOf(cfg, req)
+	identified = identified && cfg.results != nil
 	resolve := func(h, fn, col string, arg float64, hasArg bool) (float64, error) {
 		rs, err := callerHandles(cfg, req, allowPartial, h)
 		if err != nil {
@@ -1150,9 +1353,17 @@ func runCalc(_ context.Context, cfg *config, req *mcp.CallToolRequest, args tool
 		if expr == "" {
 			continue
 		}
+		if identified && !allowLiterals {
+			if err := checkCalcLiterals(cfg.results, owner, expr); err != nil {
+				return nil, err
+			}
+		}
 		v, err := evalExpression(expr, resolve)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", expr, err)
+		}
+		if identified {
+			cfg.results.rememberCalc(owner, expr, v)
 		}
 		s := formatNumber(v)
 		results = append(results, calcResult{Expression: expr, Value: v, Text: s})
@@ -1302,4 +1513,56 @@ func rewriteSQLiteCode(s string, fn func(string) string, literal func(string) st
 	}
 	flush()
 	return out.String()
+}
+
+// exactSums rounds each sum of a decimal column to the column's scale and
+// keeps its type. The operator engine adds decimals as binary floats, so
+// without this 0.1 + 0.2 sums to 0.30000000000000004 and a tie-out that
+// should be exactly zero is off by 1e-9.
+func exactSums(src *storedResult, aggs []aggItem) {
+	for i := range aggs {
+		a := &aggs[i]
+		if a.sumOf == "" {
+			continue
+		}
+		t := src.typeOf(a.sumOf)
+		if dataKind(t, nil, "") != "decimal" {
+			continue
+		}
+		a.sql = fmt.Sprintf("ROUND(%s, %d)", a.sql, decimalScale(src, a.sumOf))
+		if !a.pct {
+			a.typ = t
+		}
+	}
+}
+
+// decimalScale is the most digits after the point in any of col's values,
+// at most 10.
+func decimalScale(r *storedResult, col string) int {
+	scale := 0
+	for _, row := range r.Rows {
+		var s string
+		switch v := row[col].(type) {
+		case nil:
+			continue
+		case string:
+			s = strings.TrimSpace(v)
+		case float64:
+			s = strconv.FormatFloat(v, 'f', -1, 64)
+		default:
+			s = scalarString(v)
+		}
+		if strings.ContainsAny(s, "eE") {
+			return 10
+		}
+		if i := strings.IndexByte(s, '.'); i >= 0 {
+			if n := len(strings.TrimRight(s[i+1:], "0")); n > scale {
+				scale = n
+			}
+		}
+	}
+	if scale > 10 {
+		scale = 10
+	}
+	return scale
 }
