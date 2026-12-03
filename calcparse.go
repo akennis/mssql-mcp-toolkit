@@ -152,6 +152,8 @@ type parser struct {
 	args  []any
 	what  string    // what is being parsed, for error messages
 	now   time.Time // what today and -15y in a date comparison count from
+	// fyStart is the month a fiscal year starts in, for fiscal_year(Col).
+	fyStart int
 }
 
 func newParser(src, what string, cols []string, types map[string]string) (*parser, error) {
@@ -564,6 +566,10 @@ func compilePredicate(src, what string, cols []string, types map[string]string) 
 // selectItem is one output column: its SQL and its name.
 type selectItem struct {
 	sql, name string
+	// col is the input column an item reads, and fn the period function
+	// over it ("" for the column as it is); set by compileGroupBy.
+	col, fn string
+	fyStart int
 }
 
 // compileColumnList parses "A, B AS C" (aliases only when allowAlias).
@@ -692,6 +698,48 @@ type aggItem struct {
 	sumOf string
 }
 
+// aggregateForms are the aggregates group_aggregate takes, as a call writes
+// each one. Error messages list them, so a caller who writes one wrong sees
+// the right form.
+var aggregateForms = []struct{ name, form string }{
+	{"count", "count() or count(Col)"},
+	{"count_distinct", "count_distinct(Col)"},
+	{"sum", "sum(Col)"},
+	{"avg", "avg(Col)"},
+	{"min", "min(Col)"},
+	{"max", "max(Col)"},
+	{"median", "median(Col)"},
+	{"percentile", "percentile(Col, p)"},
+	{"count_if", "count_if(condition)"},
+	{"sum_if", "sum_if(Col, condition)"},
+	{"avg_if", "avg_if(Col, condition)"},
+	{"weighted_avg", "weighted_avg(Col, WeightCol)"},
+	{"ratio_of_sums", "ratio_of_sums(NumCol, DenCol)"},
+	{"percent_of_total", "percent_of_total(Col)"},
+}
+
+// aggregateForm is how fn is written, or "" when fn is not an aggregate.
+func aggregateForm(fn string) string {
+	if fn == "pct_of_total" {
+		fn = "percent_of_total"
+	}
+	for _, f := range aggregateForms {
+		if f.name == fn {
+			return f.form
+		}
+	}
+	return ""
+}
+
+// validAggregates lists every aggregate's form, for error messages.
+func validAggregates() string {
+	forms := make([]string, len(aggregateForms))
+	for i, f := range aggregateForms {
+		forms[i] = f.form
+	}
+	return "the aggregates are " + strings.Join(forms, ", ") + ", each optionally AS name"
+}
+
 // compileAggregates parses "count() AS n, count_distinct(PersonID) AS
 // students, count_if(CourseName LIKE '%Homeroom%') AS homerooms".
 func compileAggregates(src string, cols []string, types map[string]string) ([]aggItem, []any, error) {
@@ -703,84 +751,24 @@ func compileAggregates(src string, cols []string, types map[string]string) ([]ag
 	for n := 1; ; n++ {
 		t := p.peek()
 		if t.kind != tokIdent || t.quoted {
-			return nil, nil, p.errorf("expected an aggregate (count, count_distinct, sum, avg, min, max, count_if, sum_if, percent_of_total), found %s", t)
+			what := "an aggregate"
+			if n > 1 {
+				what = fmt.Sprintf("aggregate %d after the comma", n)
+			}
+			return nil, nil, p.errorf("expected %s, found %s; %s", what, t, validAggregates())
 		}
 		fn := strings.ToLower(t.text)
+		form := aggregateForm(fn)
+		if form == "" {
+			return nil, nil, fmt.Errorf("Aggregates: unknown aggregate %q (aggregate %d, at position %d); %s", t.text, n, t.pos+1, validAggregates())
+		}
 		p.i++
-		if err := p.expectPunct("("); err != nil {
-			return nil, nil, err
+		item, err := p.aggregate(fn, n)
+		if err == nil && p.acceptKeyword("AS") {
+			item.name, err = p.alias()
 		}
-		if (fn == "sum_if" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" || fn == "percent_of_total") && p.looksLikeCondition() {
-			return nil, nil, p.errorf("%s takes a column name first%s; to count rows that match a condition use count_if(condition), e.g. count_if(Score >= 90) AS A", fn, map[bool]string{true: ", then a comma and the condition: sum_if(Col, condition)", false: ""}[fn == "sum_if"])
-		}
-		var item aggItem
-		switch fn {
-		case "count":
-			if p.punct(")") {
-				item = aggItem{sql: "COUNT(*)", name: "count"}
-			} else if t := p.peek(); t.kind == tokOp && t.text == "*" {
-				p.i++
-				item = aggItem{sql: "COUNT(*)", name: "count"}
-			} else {
-				c, err := p.column()
-				if err != nil {
-					return nil, nil, err
-				}
-				item = aggItem{sql: "COUNT(" + quoteIdent(c) + ")", name: "count_" + c}
-			}
-		case "count_distinct":
-			c, err := p.column()
-			if err != nil {
-				return nil, nil, err
-			}
-			item = aggItem{sql: "COUNT(DISTINCT " + quoteIdent(c) + ")", name: "distinct_" + c}
-		case "sum", "avg", "min", "max":
-			c, err := p.column()
-			if err != nil {
-				return nil, nil, err
-			}
-			item = aggItem{sql: strings.ToUpper(fn) + "(" + quoteIdent(c) + ")", name: fn + "_" + c}
-			if fn == "min" || fn == "max" {
-				item.typ = types[c]
-			}
-			if fn == "sum" {
-				item.sumOf = c
-			}
-		case "percent_of_total", "pct_of_total":
-			c, err := p.column()
-			if err != nil {
-				return nil, nil, err
-			}
-			item = aggItem{sql: "SUM(" + quoteIdent(c) + ")", name: "pct_" + c, pct: true, sumOf: c}
-		case "count_if":
-			cond, err := p.predicate()
-			if err != nil {
-				return nil, nil, err
-			}
-			item = aggItem{sql: "COALESCE(SUM(CASE WHEN " + cond + " THEN 1 ELSE 0 END), 0)", name: fmt.Sprintf("count_if_%d", n)}
-		case "sum_if":
-			c, err := p.column()
-			if err != nil {
-				return nil, nil, err
-			}
-			if err := p.expectPunct(","); err != nil {
-				return nil, nil, err
-			}
-			cond, err := p.predicate()
-			if err != nil {
-				return nil, nil, err
-			}
-			item = aggItem{sql: "COALESCE(SUM(CASE WHEN " + cond + " THEN " + quoteIdent(c) + " END), 0)", name: "sum_if_" + c, sumOf: c}
-		default:
-			return nil, nil, fmt.Errorf("Aggregates: unknown aggregate %q (count, count_distinct, sum, avg, min, max, count_if, sum_if, percent_of_total)", t.text)
-		}
-		if err := p.expectPunct(")"); err != nil {
-			return nil, nil, err
-		}
-		if p.acceptKeyword("AS") {
-			if item.name, err = p.alias(); err != nil {
-				return nil, nil, err
-			}
+		if err != nil {
+			return nil, nil, p.aggregateError(err, src, t.pos, n, fn, form)
 		}
 		items = append(items, item)
 		if p.punct(",") {
@@ -797,6 +785,164 @@ func compileAggregates(src string, cols []string, types map[string]string) ([]ag
 		names[i] = selectItem{name: it.name}
 	}
 	return items, p.args, checkUniqueNames(names, "Aggregates")
+}
+
+// aggregateError puts an error met inside aggregate n, which starts at rune
+// start of src, in context: which aggregate, as much of it as was read, how
+// it is written, and - when the trouble is its shape rather than a column
+// name - every aggregate's form. Without this an incomplete aggregate said
+// only `expected "(", found end of input`.
+func (p *parser) aggregateError(err error, src string, start, n int, fn, form string) error {
+	msg := strings.TrimPrefix(err.Error(), p.what+": ")
+	r := []rune(src)
+	end := p.peek().pos
+	if end > len(r) {
+		end = len(r)
+	}
+	if end <= start {
+		end = start + len([]rune(fn))
+	}
+	read := strings.TrimSpace(string(r[start:end]))
+	out := fmt.Sprintf("%s: aggregate %d, %q: %s; %s is written %s", p.what, n, read, msg, fn, form)
+	if !strings.HasPrefix(msg, "no column ") {
+		out += "; " + validAggregates()
+	}
+	return fmt.Errorf("%s", out)
+}
+
+// aggregate parses one aggregate's parenthesized arguments, after its name.
+func (p *parser) aggregate(fn string, n int) (aggItem, error) {
+	if err := p.expectPunct("("); err != nil {
+		return aggItem{}, err
+	}
+	switch fn {
+	case "sum_if", "sum", "avg", "min", "max", "percent_of_total", "pct_of_total", "avg_if", "median", "percentile", "weighted_avg", "ratio_of_sums":
+		if p.looksLikeCondition() {
+			hint := ""
+			if fn == "sum_if" || fn == "avg_if" {
+				hint = fmt.Sprintf(", then a comma and the condition: %s(Col, condition)", fn)
+			}
+			return aggItem{}, p.errorf("%s takes a column name first%s; to count rows that match a condition use count_if(condition), e.g. count_if(Score >= 90) AS A", fn, hint)
+		}
+	}
+	// both is the condition that a row has values in both a and b, for the
+	// two-column aggregates.
+	both := func(a, b string) string {
+		return quoteIdent(a) + " IS NOT NULL AND " + quoteIdent(b) + " IS NOT NULL"
+	}
+	var item aggItem
+	switch fn {
+	case "count":
+		if p.punct(")") {
+			item = aggItem{sql: "COUNT(*)", name: "count"}
+		} else if t := p.peek(); t.kind == tokOp && t.text == "*" {
+			p.i++
+			item = aggItem{sql: "COUNT(*)", name: "count"}
+		} else {
+			c, err := p.column()
+			if err != nil {
+				return aggItem{}, err
+			}
+			item = aggItem{sql: "COUNT(" + quoteIdent(c) + ")", name: "count_" + c}
+		}
+	case "count_distinct":
+		c, err := p.column()
+		if err != nil {
+			return aggItem{}, err
+		}
+		item = aggItem{sql: "COUNT(DISTINCT " + quoteIdent(c) + ")", name: "distinct_" + c}
+	case "sum", "avg", "min", "max":
+		c, err := p.column()
+		if err != nil {
+			return aggItem{}, err
+		}
+		item = aggItem{sql: strings.ToUpper(fn) + "(" + quoteIdent(c) + ")", name: fn + "_" + c}
+		if fn == "min" || fn == "max" {
+			item.typ = p.types[c]
+		}
+		if fn == "sum" {
+			item.sumOf = c
+		}
+	case "median":
+		c, err := p.column()
+		if err != nil {
+			return aggItem{}, err
+		}
+		item = aggItem{sql: percentileFunc + "(" + quoteIdent(c) + ", 50)", name: "median_" + c}
+	case "percentile":
+		c, err := p.column()
+		if err != nil {
+			return aggItem{}, err
+		}
+		if err := p.expectPunct(","); err != nil {
+			return aggItem{}, err
+		}
+		t := p.peek()
+		pct, perr := strconv.ParseFloat(t.text, 64)
+		if t.kind != tokNumber || perr != nil || pct < 0 || pct > 100 {
+			return aggItem{}, p.errorf("expected a percentile from 0 to 100, found %s", t)
+		}
+		p.i++
+		item = aggItem{sql: percentileFunc + "(" + quoteIdent(c) + ", " + strconv.FormatFloat(pct, 'f', -1, 64) + ")", name: "p" + strings.ReplaceAll(t.text, ".", "_") + "_" + c}
+	case "percent_of_total", "pct_of_total":
+		c, err := p.column()
+		if err != nil {
+			return aggItem{}, err
+		}
+		item = aggItem{sql: "SUM(" + quoteIdent(c) + ")", name: "pct_" + c, pct: true, sumOf: c}
+	case "count_if":
+		cond, err := p.predicate()
+		if err != nil {
+			return aggItem{}, err
+		}
+		item = aggItem{sql: "COALESCE(SUM(CASE WHEN " + cond + " THEN 1 ELSE 0 END), 0)", name: fmt.Sprintf("count_if_%d", n)}
+	case "sum_if", "avg_if":
+		c, err := p.column()
+		if err != nil {
+			return aggItem{}, err
+		}
+		if err := p.expectPunct(","); err != nil {
+			return aggItem{}, err
+		}
+		cond, err := p.predicate()
+		if err != nil {
+			return aggItem{}, err
+		}
+		if fn == "sum_if" {
+			item = aggItem{sql: "COALESCE(SUM(CASE WHEN " + cond + " THEN " + quoteIdent(c) + " END), 0)", name: "sum_if_" + c, sumOf: c}
+		} else {
+			// AVG skips the NULLs the CASE leaves for rows that fail the
+			// condition (and rows whose Col is NULL), and is NULL, not 0,
+			// when no row is left.
+			item = aggItem{sql: "AVG(CASE WHEN " + cond + " THEN " + quoteIdent(c) + " END)", name: "avg_if_" + c}
+		}
+	case "weighted_avg", "ratio_of_sums":
+		a, err := p.column()
+		if err != nil {
+			return aggItem{}, err
+		}
+		if err := p.expectPunct(","); err != nil {
+			return aggItem{}, err
+		}
+		b, err := p.column()
+		if err != nil {
+			return aggItem{}, err
+		}
+		// Both over the rows that have both values; NULLIF makes a zero
+		// denominator NULL rather than an error, and 1.0 * keeps two integer
+		// sums from dividing as integers.
+		num := quoteIdent(a)
+		name := "ratio_" + a + "_" + b
+		if fn == "weighted_avg" {
+			num = quoteIdent(a) + " * " + quoteIdent(b)
+			name = "weighted_avg_" + a
+		}
+		item = aggItem{
+			sql:  "1.0 * SUM(CASE WHEN " + both(a, b) + " THEN " + num + " END) / NULLIF(SUM(CASE WHEN " + both(a, b) + " THEN " + quoteIdent(b) + " END), 0)",
+			name: name,
+		}
+	}
+	return item, p.expectPunct(")")
 }
 
 func checkUniqueNames(items []selectItem, what string) error {
@@ -839,13 +985,15 @@ type statResolver func(handle, fn, col string, arg float64, hasArg bool) (float6
 // round(x[, n]), abs(x), coalesce(a, b, ...), percent(part, whole),
 // ratio(a, b), if(condition, then, else) with a filter-style condition, and
 // stored-result statistics written as in calc (@qx4.sum(Amount)), which are
-// worked out first and bound as numbers. Division is always real division,
+// worked out first and bound as numbers, and the date periods month(Col),
+// quarter, year, week and fiscal_year (see calcperiod.go). Division is always real division,
 // and by zero gives NULL.
-func compileDerived(src string, cols []string, types map[string]string, resolve statResolver) ([]derivedItem, []any, error) {
+func compileDerived(src string, cols []string, types map[string]string, resolve statResolver, fyStart int) ([]derivedItem, []any, error) {
 	p, err := newParser(src, "Add", cols, types)
 	if err != nil {
 		return nil, nil, err
 	}
+	p.fyStart = fyStart
 	var items []derivedItem
 	for {
 		e, err := p.arith(resolve)
@@ -1040,7 +1188,14 @@ func (p *parser) arithPrimary(resolve statResolver) (string, error) {
 			}
 			return "(CASE WHEN " + cond + " THEN " + a + " ELSE " + b + " END)", nil
 		}
-		return "", fmt.Errorf("Add: unknown function %q (round, abs, coalesce, percent, ratio, if)", t.text)
+		if isPeriodFunc(fn) {
+			c, err := p.period(fn)
+			if err != nil {
+				return "", err
+			}
+			return periodSQL(fn, quoteIdent(c), p.fyStart), nil
+		}
+		return "", fmt.Errorf("Add: unknown function %q (round, abs, coalesce, percent, ratio, if, and the date periods %s)", t.text, periodNames)
 	case t.kind == tokIdent && (t.quoted || !reservedWords[strings.ToLower(t.text)]):
 		c, err := p.column()
 		if err != nil {

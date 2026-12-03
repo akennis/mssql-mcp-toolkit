@@ -180,10 +180,14 @@ type config struct {
 	// reviewed rollup files the decode tool applies (see lookups.go).
 	// lookupCache holds the query lookups' rows for lookupTTL; lookupPool is
 	// the connection pool they load through, set when the servers are built.
-	lookups     []*lookupSpec
-	lookupTTL   time.Duration
-	lookupCache *lookupCache
-	lookupPool  *connPool
+	lookups []*lookupSpec
+	// fiscalYearStart is the month (1-12) a fiscal year starts in, from the
+	// tool file's fiscalYearStartMonth; 0 means the default, July. The
+	// fiscal_year(Col) period uses it.
+	fiscalYearStart int
+	lookupTTL       time.Duration
+	lookupCache     *lookupCache
+	lookupPool      *connPool
 	// queryToolRewrite qualifies tool mentions in text rendered per server
 	// after loading (the shared-parameter notes); nil without --query-tools.
 	queryToolRewrite mentionRewriter
@@ -978,6 +982,7 @@ func loadConfig(args []string) (*config, error) {
 		cfg.queryToolGroups = file.Groups
 		cfg.querySharedParams = file.SharedParams
 		cfg.lookups = file.Lookups
+		cfg.fiscalYearStart = file.FiscalYearStart
 		cfg.queryToolRewrite = file.rewrite
 	}
 	if cfg.queryToolsOnly && len(cfg.queryTools) == 0 {

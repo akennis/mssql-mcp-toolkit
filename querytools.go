@@ -242,6 +242,12 @@ type queryToolSpec struct {
 	// legitimately blank in every row (a figure not loaded yet) stays unless
 	// it is named here.
 	DropEmptyColumns []string `json:"dropEmptyColumns,omitempty" yaml:"dropEmptyColumns,omitempty"`
+	// EffectiveDates names two result columns, from and to, between which
+	// each row was in effect (a position's start and end). A NULL end is
+	// open. It travels with the stored result, so a join with AsOfLeft can
+	// match each left row to the right row in effect on its date without
+	// the caller naming the columns. See runJoin.
+	EffectiveDates []string `json:"effectiveDates,omitempty" yaml:"effectiveDates,omitempty"`
 
 	// format is OutputFormat parsed, filled in by validate.
 	format outputFormat
@@ -342,6 +348,9 @@ type queryToolFile struct {
 	// Lookups is the root file's `lookups:` block: code tables and rollups the
 	// decode tool joins onto a stored result. See lookups.go.
 	Lookups []*lookupSpec
+	// FiscalYearStart is the root file's fiscalYearStartMonth: the month
+	// (1-12) a fiscal year starts in, 0 when not set.
+	FiscalYearStart int
 	// rewrite is applyGroupNaming's mention rewriter, kept so text rendered
 	// later for a particular server — the shared parameter notes — can have
 	// its tool mentions qualified the same way the descriptions were.
@@ -456,7 +465,11 @@ func parseQueryToolsFileAs(path string, reserved map[string]bool, callName strin
 	if err != nil {
 		return nil, fmt.Errorf("--query-tools: %w", err)
 	}
-	return &queryToolFile{Specs: specs, Groups: groups, SharedParams: shared, Lookups: lookups, rewrite: rewrite}, nil
+	fyStart, err := readFiscalYearStart(path)
+	if err != nil {
+		return nil, fmt.Errorf("--query-tools: %w", err)
+	}
+	return &queryToolFile{Specs: specs, Groups: groups, SharedParams: shared, Lookups: lookups, FiscalYearStart: fyStart, rewrite: rewrite}, nil
 }
 
 // validateSharedParams checks the root file's `sharedParameters:` block and
@@ -576,12 +589,18 @@ func collectQueryToolsShared(path, inheritedGroup string, visiting map[string]bo
 			Shared  []queryToolParam           `yaml:"sharedParameters"`
 			// Lookups is read by readLookups, from the root file only.
 			Lookups yaml.Node `yaml:"lookups"`
+			// FiscalYearStart is read by readFiscalYearStart, from the root
+			// file only.
+			FiscalYearStart yaml.Node `yaml:"fiscalYearStartMonth"`
 		}
 		if err := dec.Decode(&wrapper); err != nil && !errors.Is(err, io.EOF) {
 			return nil, nil, nil, fmt.Errorf("--query-tools: reading %s: %w", path, err)
 		}
 		if wrapper.Lookups.Kind != 0 && inheritedGroup != "" {
 			return nil, nil, nil, fmt.Errorf("--query-tools: %s: `lookups:` belongs in the root file", path)
+		}
+		if wrapper.FiscalYearStart.Kind != 0 && inheritedGroup != "" {
+			return nil, nil, nil, fmt.Errorf("--query-tools: %s: `fiscalYearStartMonth:` belongs in the root file", path)
 		}
 		for name, g := range wrapper.Groups {
 			groupDefs[name] = g
@@ -1131,6 +1150,17 @@ func (s *queryToolSpec) validate(reserved, seen map[string]bool) error {
 	if len(s.DropEmptyColumns) > 0 && format == formatScalar {
 		return errors.New(`dropEmptyColumns applies to outputFormat "csv" and "md"`)
 	}
+	if len(s.EffectiveDates) > 0 {
+		if format == formatScalar {
+			return errors.New(`effectiveDates applies to outputFormat "csv" and "md"`)
+		}
+		if len(s.EffectiveDates) != 2 || strings.TrimSpace(s.EffectiveDates[0]) == "" || strings.TrimSpace(s.EffectiveDates[1]) == "" {
+			return errors.New("effectiveDates names two columns, [from, to]")
+		}
+		if strings.EqualFold(strings.TrimSpace(s.EffectiveDates[0]), strings.TrimSpace(s.EffectiveDates[1])) {
+			return errors.New("effectiveDates names the same column twice")
+		}
+	}
 
 	// requireAnyOf names declared parameters, each spelled as declared so the
 	// call-time lookup and the error message match the advertised schema. A
@@ -1614,6 +1644,7 @@ func handleStoredQueryTool(ctx context.Context, cfg *config, pool *connPool, spe
 		r = newStoredResult(cfg, res, prov, label, lineageOf(parents...))
 		r.hidden = hiddenColumns(res.Columns, menu)
 		r.display = cols
+		r.effective = effectiveDateColumns(spec, r)
 		notes = plausibilityNotes(spec, given, expanded, r)
 		if why := storeFor(cfg, owner, identified, r); why != "" {
 			notes = append(notes, why)
@@ -2216,6 +2247,7 @@ func storedPick(keep *pickKeep, spec *queryToolSpec, cols, all []string, row map
 	res := &queryResult{Columns: all, Rows: []map[string]any{row}, RowCount: 1}
 	r := newStoredResult(keep.cfg, res, provenance{Tool: spec.Name, Args: keep.args}, "", lineageOf())
 	r.hidden = hiddenColumns(all, cols)
+	r.effective = effectiveDateColumns(spec, r)
 	var notes []string
 	if why := storeFor(keep.cfg, keep.owner, keep.identified, r); why != "" {
 		notes = append(notes, why)
@@ -2580,4 +2612,40 @@ func scalarString(v any) string {
 	default:
 		return fmt.Sprint(x)
 	}
+}
+
+// readFiscalYearStart reads the root file's fiscalYearStartMonth: the month a
+// fiscal year starts in (7 = July to June), for the fiscal_year(Col) period.
+// Absent is 0, which the operators read as July.
+func readFiscalYearStart(path string) (int, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+	var probe struct {
+		M yaml.Node `yaml:"fiscalYearStartMonth"`
+	}
+	if err := yaml.Unmarshal(data, &probe); err != nil || probe.M.Kind == 0 {
+		// Not a mapping (a bare list of tools), or no setting.
+		return 0, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(probe.M.Value))
+	if err != nil || n < 1 || n > 12 {
+		return 0, fmt.Errorf("fiscalYearStartMonth must be a month number 1-12 (7 = July to June), got %q", probe.M.Value)
+	}
+	return n, nil
+}
+
+// effectiveDateColumns resolves spec's effectiveDates against r's columns:
+// nil unless the result has both.
+func effectiveDateColumns(spec *queryToolSpec, r *storedResult) []string {
+	if len(spec.EffectiveDates) != 2 {
+		return nil
+	}
+	from, ok1 := r.column(spec.EffectiveDates[0])
+	to, ok2 := r.column(spec.EffectiveDates[1])
+	if !ok1 || !ok2 {
+		return nil
+	}
+	return []string{from, to}
 }

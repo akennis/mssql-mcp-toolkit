@@ -54,6 +54,9 @@ func registerDescribeTool(server *mcp.Server, cfg *config, specs []*queryToolSpe
 	}, func(_ context.Context, _ *mcp.CallToolRequest, in describeInput) (*mcp.CallToolResult, any, error) {
 		spec := findQueryTool(cfg, in.Tool)
 		if spec == nil {
+			if text := describeOperatorTool(cfg, in.Tool); text != "" {
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
+			}
 			names := make([]string, 0, len(specs))
 			for _, s := range specs {
 				names = append(names, s.Name)
@@ -175,12 +178,52 @@ func describeQueryTool(cfg *config, s *queryToolSpec) string {
 	if len(s.Columns) > 0 {
 		fmt.Fprintf(&b, "\nColumns: %s\n", strings.Join(s.Columns, ", "))
 	}
+	if len(s.EffectiveDates) == 2 {
+		fmt.Fprintf(&b, "\nEffective dates: each row was in effect from %s to %s (a blank end is open). A join with AsOfLeft=<date column> matches each left row to the row in effect on its date without naming these.\n", s.EffectiveDates[0], s.EffectiveDates[1])
+	}
 	fmt.Fprintf(&b, "\nOutput: %s", s.format)
 	if s.ResultColumn != "" {
 		fmt.Fprintf(&b, " (the %s column)", s.ResultColumn)
 	}
 	b.WriteString("\n")
 	return b.String()
+}
+
+// describeOperatorTool renders an operator tool's notes (group_aggregate,
+// filter, ...) when name is one, or "" when it is not. An operator's tool
+// description is already its full notes; this adds its parameters and, with
+// the operators on a group's server, which server that is.
+func describeOperatorTool(cfg *config, name string) string {
+	want := strings.ToLower(strings.TrimSpace(name))
+	if want == "" || !cfg.handlesOn() {
+		return ""
+	}
+	server := ""
+	if g := operatorsGroup(cfg); g != nil {
+		server = groupServerName(g)
+	}
+	for _, op := range operatorSpecs(cfg, server) {
+		tool := prefixedName(cfg, op.suffix)
+		call := callNameOn(cfg, server, tool)
+		if !strings.EqualFold(tool, want) && !strings.EqualFold(call, want) && !strings.HasSuffix(want, "_"+strings.ToLower(tool)) {
+			continue
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "# %s", call)
+		if server != "" {
+			fmt.Fprintf(&b, " (on the %s server)", server)
+		}
+		fmt.Fprintf(&b, "\n\n%s\n\n%s\n\nParameters:\n", op.title, strings.TrimSpace(op.desc))
+		for _, p := range op.props {
+			fmt.Fprintf(&b, "- %s (%s, %s)", p.name, p.typ, requiredWord(p.required))
+			if p.desc != "" {
+				fmt.Fprintf(&b, ": %s", p.desc)
+			}
+			b.WriteString("\n")
+		}
+		return b.String()
+	}
+	return ""
 }
 
 func requiredWord(required bool) string {

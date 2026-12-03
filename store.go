@@ -82,6 +82,12 @@ type storedResult struct {
 	// display, when set, is the columns the query call asked to see; the reply
 	// to a filter or sort of it shows these, not every non-hidden column.
 	display []string
+	// effective, when set, is the pair of columns (from, to) between which
+	// each row was in effect: a position's start and end, an enrollment's.
+	// A join with AsOfLeft matches a left row's date against them when the
+	// call names no AsOfRight. A NULL end is open. Derived results keep it
+	// while both columns survive under their names.
+	effective []string
 	// origRow, set only on a re-ordered view made by show, is each row's
 	// 1-based place in the stored result the view came from. See
 	// storedRowNumber.
@@ -138,6 +144,22 @@ func (r *storedResult) inheritHidden(inputs ...*storedResult) {
 				r.hidden = append(r.hidden, c)
 				break
 			}
+		}
+	}
+}
+
+// inheritEffective takes the effective-date columns of the first input
+// whose two columns r still has.
+func (r *storedResult) inheritEffective(inputs ...*storedResult) {
+	for _, in := range inputs {
+		if len(in.effective) != 2 {
+			continue
+		}
+		from, ok1 := r.column(in.effective[0])
+		to, ok2 := r.column(in.effective[1])
+		if ok1 && ok2 && from == in.effective[0] && to == in.effective[1] {
+			r.effective = []string{from, to}
+			return
 		}
 	}
 }

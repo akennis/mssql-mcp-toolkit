@@ -31,10 +31,11 @@ const (
 	opSort       = "sort_limit"
 	opCalc       = "calc"
 	opCalcSQL    = "calc_sql"
+	opPivot      = "pivot"
 )
 
 // operatorSuffixes is every operator, in the order they are registered.
-var operatorSuffixes = []string{opUnion, opIntersect, opDifference, opFilter, opGroup, opJoin, opProject, opSort, opCalc, opCalcSQL}
+var operatorSuffixes = []string{opUnion, opIntersect, opDifference, opFilter, opGroup, opPivot, opJoin, opProject, opSort, opCalc, opCalcSQL}
 
 // handleToolNames is every tool name the stored-result tools can take on this
 // server, so a --query-tools file cannot define one that shadows them.
@@ -402,6 +403,7 @@ func storeOperatorResult(cfg *config, req *mcp.CallToolRequest, server, name str
 		lineage: lineageOf(out.inputs...),
 	}
 	r.inheritHidden(out.inputs...)
+	r.inheritEffective(out.inputs...)
 	restoreBits(r)
 	if out.keepDisplay && len(out.inputs) == 1 {
 		r.display = out.inputs[0].display
@@ -499,16 +501,26 @@ func operatorSpecs(cfg *config, server string) []opSpec {
 		{
 			suffix: opGroup, title: "Group and count a stored result",
 			desc: "Group a stored result's rows and count, sum or average them exactly - the way to answer how many, how much, or per-X questions. " +
-				"Aggregates: count(), count(Col), count_distinct(Col), sum(Col), avg(Col), min(Col), max(Col), count_if(condition), sum_if(Col, condition), each optionally AS name. " +
+				"Aggregates: count(), count(Col), count_distinct(Col), sum(Col), avg(Col), min(Col), max(Col), count_if(condition), sum_if(Col, condition), each optionally AS name, and: " +
+				"avg_if(Col, condition) - the average of Col over rows where the condition holds, NULL if none; " +
+				"median(Col) - the exact median, the mean of the two middle values for an even count; " +
+				"percentile(Col, p) - the interpolated p-th percentile (0 to 100), as calc's; " +
+				"weighted_avg(Col, WeightCol) - sum(Col * WeightCol) / sum(WeightCol); " +
+				"ratio_of_sums(NumCol, DenCol) - sum(NumCol) / sum(DenCol). " +
+				"All of these skip NULLs (the two-column ones skip rows missing either value) and give NULL, not 0, when there is nothing to divide by. " +
+				"weighted_avg averages Col weighting each row by WeightCol, while ratio_of_sums divides one total by another, so salary per FTE is ratio_of_sums(Salary, FTE), not weighted_avg. " +
+				"Example (teachers, average and median salary, and salary per FTE by year): Handle=qx9 By=FiscalYear Aggregates=\"count_distinct(EmpNo) AS teachers, avg_if(Salary, Salary > 0) AS avg_salary, median(Salary) AS median_salary, ratio_of_sums(Salary, FTE) AS salary_per_fte\". " +
 				"Group by a readable column (Building, Grade), not an id column: id columns are hidden, so the output would show only the aggregates, unlabeled. count() with no By gives one total row. To compare per-building or per-grade numbers, prefer a rollup tool that already returns them. " +
 				"sum_if takes the column first, then the condition; to count rows that match a condition use count_if(condition) alone. Example (score bands from a grades handle): Handle=qx8 Aggregates=\"count() AS total, count_if(NumericScore >= 90) AS A, count_if(NumericScore >= 80 AND NumericScore < 90) AS B, count_if(NumericScore < 65) AS Below65\". " +
 				"Example (students scheduled into Homeroom and nothing else): Handle=qx6 By=PersonID Aggregates=\"count() AS courses, count_if(CourseName LIKE '%Homeroom%') AS homerooms\" Having=\"courses = homerooms\". " +
-				"sum is a net sum (negative rows subtract). percent_of_total(Col) is each group's share of the sum of Col over the groups returned, in percent. Total=true adds a last row, labelled Total, aggregating every row of the groups returned. " +
+				"sum is a net sum (negative rows subtract). percent_of_total(Col) is each group's share of the sum of Col over the groups returned, in percent. Total=true adds a last row, labelled Total, aggregating every row of the groups returned (so its median is the median of all those rows, not of the group medians). " +
 				"Rollup=<lookup> decodes the handle with that lookup first (as the decode tool does), so By can name the columns it adds. " +
+				"By can group a date column by calendar period: month(Col) gives Month as yyyy-mm, quarter(Col) Quarter as yyyy-Qn, year(Col) Year, week(Col) Week as the Monday that starts it, fiscal_year(Col) FiscalYear (named for the year it ends); each optionally AS a name, and each sorts in date order. " +
+				"Example (days absent per unit per month): Handle=qx6 By=\"BargainingUnit, month(AbsenceDate)\" Aggregates=\"sum(Days) AS Days\"; then pivot Rows=BargainingUnit Columns=Month Value=Days for one column per month. " +
 				"Example (net amount and share per state object, with a total): Handle=qx9 By=\"StateObject, StateObjectDesc\" Aggregates=\"sum(Amount) AS Amount, percent_of_total(Amount) AS Pct\" Total=true.",
 			props: []prop{
 				{name: "Handle", typ: "string", desc: "The handle to group.", required: true},
-				{name: "By", typ: "string", desc: "Columns to group by, comma-separated; omit for one row of totals."},
+				{name: "By", typ: "string", desc: "Columns to group by, comma-separated, and date periods month(Col), quarter(Col), year(Col), week(Col), fiscal_year(Col); omit for one row of totals."},
 				{name: "Aggregates", typ: "string", desc: "The aggregates, comma-separated.", required: true},
 				{name: "Having", typ: "string", desc: "Optional condition on the output columns, same syntax as filter."},
 				{name: "Total", typ: "boolean", desc: "True to add a last row with the aggregates over all the groups returned."},
@@ -518,16 +530,20 @@ func operatorSpecs(cfg *config, server string) []opSpec {
 			},
 			run: runGroup,
 		},
+		pivotSpec(),
 		{
 			suffix: opJoin, title: "Join two stored results",
 			desc: "Combine two stored results on matching columns. Type is inner (default), left, semi (left rows that have a match) or anti (left rows with no match). " +
-				"Parameters are Left and Right (two separate handles); an inner join may instead take both as Handle=\"a,b\". On is a column both sides have (PersonID), or LeftCol = RightCol; the two columns must hold the same kind of value (id to id, name to name). Example: Left=qx4 Right=qx7 On=PersonID Type=anti.",
+				"Parameters are Left and Right (two separate handles); an inner join may instead take both as Handle=\"a,b\". On is a column both sides have (PersonID), or LeftCol = RightCol; the two columns must hold the same kind of value (id to id, name to name). Example: Left=qx4 Right=qx7 On=PersonID Type=anti. " +
+				"As-of join: AsOfLeft=<date column of Left> matches each left row to the right row in effect on that row's own date, for a right side that holds a history (rows with from/to dates, e.g. positions over several fiscal years): Left=qx3 Right=qx5 On=EmpNo AsOfLeft=AbsenceDate Type=left gives each absence the position held that day. The right's from/to columns come from the result itself when its tool declares them, else AsOfRight=\"Effective, EndDate\". The reply counts left rows with no row in effect and rows that matched more than one.",
 			props: []prop{
 				{name: "Left", typ: "string", desc: "The left handle. Give Left and Right, or Handle."},
 				{name: "Right", typ: "string", desc: "The right handle."},
 				{name: "Handle", typ: "string", desc: "Inner joins only: the two handles comma-separated (\"xj3,xj6\"), in place of Left and Right. Other types need Left and Right, because which side is which changes the result."},
 				{name: "On", typ: "string", desc: "Join columns, comma-separated.", required: true},
 				{name: "Type", typ: "string", desc: "inner, left, semi or anti."},
+				{name: "AsOfLeft", typ: "string", desc: "Optional: a date column of Left. Each left row then matches only the right rows in effect on that row's own date (AbsenceDate), so a history on the right (positions over several years) gives each row the value true on its date."},
+				{name: "AsOfRight", typ: "string", desc: "Optional with AsOfLeft: the right's from and to date columns, \"From, To\" (a blank To is open). Omit when the right result carries its effective dates, as a tool that lists them says."},
 				propSaveAs, propAllowPartial, propPreview,
 			},
 			run: runJoin,
@@ -535,7 +551,7 @@ func operatorSpecs(cfg *config, server string) []opSpec {
 		{
 			suffix: opProject, title: "Choose columns of a stored result",
 			desc: "Keep, reorder, rename (Col AS Name) and optionally de-duplicate existing columns of a stored result, and add computed columns. Columns takes column names only. " +
-				"Add takes new columns as expressions, each AS a name: numbers, columns, + - * / ( ), round(x, n), abs, coalesce(a, b), percent(part, whole), ratio(a, b), if(condition, a, b), and statistics of a stored result as in calc (@qx4.sum(Amount)). " +
+				"Add takes new columns as expressions, each AS a name: numbers, columns, + - * / ( ), round(x, n), abs, coalesce(a, b), percent(part, whole), ratio(a, b), if(condition, a, b), the date periods month(Col), quarter(Col), year(Col), week(Col), fiscal_year(Col) (as group_aggregate's By), and statistics of a stored result as in calc (@qx4.sum(Amount)). " +
 				"A new name (after AS) must be one word of letters, digits and underscores, with no hyphen, space or slash: DaysAbsent AS Absences_25_26, never Absences25-26. " +
 				"Examples: Handle=qx4 Columns=\"PersonID, LastName AS Surname\" Distinct=true; Handle=qx7 Add=\"round(percent(Amount, @qx7.sum(Amount)), 2) AS PctOfTotal, Budget - Spent AS Remaining\" (Columns omitted keeps every column).",
 			props: []prop{
@@ -900,7 +916,7 @@ func runGroup(ctx context.Context, cfg *config, req *mcp.CallToolRequest, args t
 	}
 	var by []selectItem
 	if b := args.str("By"); b != "" {
-		if by, err = compileColumnList(b, "By", src.Columns, false); err != nil {
+		if by, err = compileGroupBy(b, "By", src.Columns, src.typeMap(), cfg.fiscalYearStart); err != nil {
 			return nil, err
 		}
 	}
@@ -919,11 +935,14 @@ func runGroup(ctx context.Context, cfg *config, req *mcp.CallToolRequest, args t
 	outTypes := map[string]string{} // for Having's date comparisons
 	outer := make([]string, 0, len(by)+len(aggs))
 	for _, b := range by {
-		sel = append(sel, b.sql)
+		sel = append(sel, b.sql+" AS "+quoteIdent(b.name))
 		groupBy = append(groupBy, b.sql)
 		outCols = append(outCols, b.name)
 		havingCols = append(havingCols, b.name)
-		outTypes[b.name] = src.typeOf(b.name)
+		outTypes[b.name] = src.typeOf(b.col)
+		if b.fn != "" {
+			outTypes[b.name] = periodType(b.fn)
+		}
 		outer = append(outer, quoteIdent(b.name))
 	}
 	for i, a := range aggs {
@@ -996,7 +1015,7 @@ func runGroup(ctx context.Context, cfg *config, req *mcp.CallToolRequest, args t
 		if having != "" {
 			match := make([]string, len(by))
 			for i, b := range by {
-				match[i] = "k." + quoteIdent(b.name) + " IS t." + b.sql
+				match[i] = "k." + quoteIdent(b.name) + " IS " + b.qualified("t")
 			}
 			tq += " WHERE EXISTS (SELECT 1 FROM (" + kept + ") AS k WHERE " + strings.Join(match, " AND ") + ")"
 			tParams = append(tParams, qParams...)
@@ -1012,7 +1031,7 @@ func runGroup(ctx context.Context, cfg *config, req *mcp.CallToolRequest, args t
 		labelled := false
 		for _, b := range by {
 			row[b.name] = nil
-			if !labelled && affinity(src.typeOf(b.name)) != "number" {
+			if !labelled && affinity(outTypes[b.name]) != "number" {
 				row[b.name] = "Total"
 				labelled = true
 			}
@@ -1028,7 +1047,7 @@ func runGroup(ctx context.Context, cfg *config, req *mcp.CallToolRequest, args t
 	if err == nil && out != nil {
 		// The output keeps the input's column types; a decoded column's type
 		// comes from the decoded rows.
-		out.typeSources = []*storedResult{src}
+		out.typeSources = []*storedResult{periodTypes(by), src}
 	}
 	return out, err
 }
@@ -1098,6 +1117,13 @@ func runJoin(ctx context.Context, cfg *config, req *mcp.CallToolRequest, args to
 		conds[i] = le + " = " + re
 	}
 	on := strings.Join(conds, " AND ")
+	asOf, asOfNote, err := asOfCondition(l, r, args.str("AsOfLeft"), args.str("AsOfRight"))
+	if err != nil {
+		return nil, err
+	}
+	if asOf != "" {
+		on += " AND " + asOf
+	}
 
 	// The right side's columns, minus a join column of the same name, and
 	// renamed where they would collide with a left column.
@@ -1155,10 +1181,37 @@ func runJoin(ctx context.Context, cfg *config, req *mcp.CallToolRequest, args to
 		}
 		rows, err := queryRows(ctx, cfg.calc.db, cfg.results.maxRows, q)
 		out = &opOutput{rows: rows, inputs: inputs}
-		if err == nil && len(rows.rows) == 0 && kind != "anti" && len(l.Rows) > 0 && len(r.Rows) > 0 {
+		if err == nil && len(rows.rows) == 0 && kind != "anti" && len(l.Rows) > 0 && len(r.Rows) > 0 && asOf == "" {
 			out.notes = append(out.notes, fmt.Sprintf("0 rows: no value of the Left column(s) equals any value of the Right column(s) in On=%q. The columns probably hold different things (a name against an id, say). Look at both handles and pick the pair that hold the same values; do not carry on with this empty result", onSrc))
 		}
-		return err
+		if err != nil || asOf == "" {
+			return err
+		}
+		// An as-of join says how well the dates lined up: left rows with no
+		// right row in effect on their date, and left rows that matched more
+		// than one (which a sum over the joined rows would count twice).
+		out.notes = append(out.notes, asOfNote)
+		lt, rt := quoteIdent(tables[0]), quoteIdent(tables[1])
+		var none, multi, multiRows int
+		if err := cfg.calc.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+lt+" AS l WHERE NOT EXISTS (SELECT 1 FROM "+rt+" AS r WHERE "+on+")").Scan(&none); err != nil {
+			return err
+		}
+		if err := cfg.calc.db.QueryRowContext(ctx, "SELECT COUNT(*), COALESCE(SUM(n), 0) FROM (SELECT COUNT(*) AS n FROM "+lt+" AS l JOIN "+rt+" AS r ON "+on+" GROUP BY l.rowid HAVING COUNT(*) > 1)").Scan(&multi, &multiRows); err != nil {
+			return err
+		}
+		if none > 0 {
+			what := "are left out"
+			if kind == "left" {
+				what = "are kept with the right columns blank"
+			} else if kind == "anti" {
+				what = "are the result"
+			}
+			out.notes = append(out.notes, fmt.Sprintf("%d of %d left row(s) have no right row in effect on their date, and %s", none, len(l.Rows), what))
+		}
+		if multi > 0 && (kind == "inner" || kind == "left") {
+			out.notes = append(out.notes, fmt.Sprintf("WARNING: %d left row(s) matched more than one right row in effect on the same date (%d joined rows), so a sum over this result counts them more than once; narrow the right side first (one row per key and date, e.g. primary positions only)", multi, multiRows))
+		}
+		return nil
 	})
 	return out, err
 }
@@ -1206,7 +1259,7 @@ func runProject(ctx context.Context, cfg *config, req *mcp.CallToolRequest, args
 			}
 			return columnStat(rs[0], fn, col, arg, hasArg)
 		}
-		if derived, params, err = compileDerived(addSrc, in.Columns, in.typeMap(), resolve); err != nil {
+		if derived, params, err = compileDerived(addSrc, in.Columns, in.typeMap(), resolve, cfg.fiscalYearStart); err != nil {
 			return nil, err
 		}
 	}
@@ -1565,4 +1618,53 @@ func decimalScale(r *storedResult, col string) int {
 		scale = 10
 	}
 	return scale
+}
+
+// asOfCondition is the extra join condition of an as-of join: the right
+// row's [from, to] span holds the left row's date. A NULL from or to is
+// open on that side. It returns "" when asOfLeft is blank, and a note that
+// says which columns were matched.
+func asOfCondition(l, r *storedResult, asOfLeft, asOfRight string) (string, string, error) {
+	asOfLeft = strings.Trim(strings.TrimSpace(asOfLeft), "[]")
+	if asOfLeft == "" {
+		if strings.TrimSpace(asOfRight) != "" {
+			return "", "", fmt.Errorf("AsOfRight needs AsOfLeft: name the left date column each row is matched on (AsOfLeft=AbsenceDate)")
+		}
+		return "", "", nil
+	}
+	d, ok := l.column(asOfLeft)
+	if !ok {
+		return "", "", fmt.Errorf("AsOfLeft: %s has no column %q (columns: %s)", l.ID, asOfLeft, strings.Join(l.visibleColumns(), ", "))
+	}
+	if t := l.typeOf(d); t != "" && !isDateType(t) {
+		return "", "", fmt.Errorf("AsOfLeft: %s is %s, not a date column", d, strings.ToLower(t))
+	}
+	var span []string
+	if s := strings.TrimSpace(asOfRight); s != "" {
+		for _, c := range splitList(s) {
+			span = append(span, strings.Trim(c, "[]"))
+		}
+		if len(span) != 2 {
+			return "", "", fmt.Errorf("AsOfRight takes two columns of Right, \"From, To\", got %q", asOfRight)
+		}
+	} else if len(r.effective) == 2 {
+		span = r.effective
+	} else {
+		return "", "", fmt.Errorf("AsOfLeft: %s does not say which of its columns bound each row's effective dates; pass AsOfRight=\"From, To\" with its start and end date columns (columns: %s)", r.ID, strings.Join(r.Columns, ", "))
+	}
+	for i, c := range span {
+		rc, ok := r.column(c)
+		if !ok {
+			return "", "", fmt.Errorf("AsOfRight: %s has no column %q (columns: %s)", r.ID, c, strings.Join(r.Columns, ", "))
+		}
+		if t := r.typeOf(rc); t != "" && !isDateType(t) {
+			return "", "", fmt.Errorf("AsOfRight: %s is %s, not a date column", rc, strings.ToLower(t))
+		}
+		span[i] = rc
+	}
+	ld := "date(l." + quoteIdent(d) + ")"
+	from, to := "r."+quoteIdent(span[0]), "r."+quoteIdent(span[1])
+	cond := "(" + ld + " IS NOT NULL AND (" + from + " IS NULL OR date(" + from + ") <= " + ld + ") AND (" + to + " IS NULL OR date(" + to + ") >= " + ld + "))"
+	note := fmt.Sprintf("as of each row's %s: matched to the %s row whose %s..%s holds that date (a blank end is open)", d, r.ID, span[0], span[1])
+	return cond, note, nil
 }

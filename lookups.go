@@ -725,6 +725,7 @@ func registerLookupTools(mcpServer *mcp.Server, cfg *config, pool *connPool, ser
 		lookup := callNameOn(cfg, server, prefixedName(cfg, opLookup))
 		add(opDecode, "Decode codes in a stored result",
 			"Add descriptions and rollup levels to the codes in a stored result, from the database's own code tables (or a reviewed rollup file): a new handle with every row kept and the lookup's columns joined on. "+
+				"It is the general way to put a readable name beside any code column a result carries, shown or hidden, whatever tool or join it came from - so a join on a code never needs a second join only to fetch its name. "+
 				"Codes that find no match are listed in the reply, never dropped. Column is the code column; Lookup picks the lookup and may be left out when the column name identifies it. "+
 				"Lookups: "+lookupNames(cfg)+" ("+callNameOn(cfg, server, prefixedName(cfg, opListLookups))+" describes them, "+lookup+" shows one). "+
 				"Example: Handle=qx4 Column=StateObject Lookup=state_object Preview=0.",

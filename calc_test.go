@@ -175,7 +175,7 @@ func TestOperatorErrorsNameTheProblem(t *testing.T) {
 		{"sales_filter", map[string]any{"Handle": sched, "Where": "load_extension('x') = 1"}, "no column"},
 		{"sales_filter", map[string]any{"Handle": sched, "Where": "CourseName = NULL"}, "IS NULL"},
 		{"sales_filter", map[string]any{"Handle": sched, "Where": "CourseName = 'x"}, "unterminated"},
-		{"sales_group_aggregate", map[string]any{"Handle": sched, "Aggregates": "median(Credits)"}, "unknown aggregate"},
+		{"sales_group_aggregate", map[string]any{"Handle": sched, "Aggregates": "mode(Credits)"}, "unknown aggregate"},
 		{"sales_group_aggregate", map[string]any{"Handle": sched, "By": "PersonID", "Aggregates": "count() AS PersonID"}, "appears twice"},
 		{"sales_join", map[string]any{"Left": sched, "Right": sched, "On": "PersonID", "Type": "outer"}, "Type must be"},
 		{"sales_filter", map[string]any{"Handle": sched, "Where": "PersonID = 1", "Bogus": 1}, "unrecognized parameter"},

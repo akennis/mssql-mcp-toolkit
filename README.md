@@ -466,7 +466,7 @@ a debug aid; turn it off again afterwards.
 | --- | --- | --- |
 | `<prefix>_query` | Unless `--query-tools-only`. Base server only | Run one T-SQL statement |
 | `<prefix>_get_metadata`, `<prefix>_list_metadata` | Same | Read the documentation you supply with `--metadata-*` |
-| `<prefix>_describe_tool` | When a `--query-tools` file defines tools | Full description, details, parameters and columns of a custom tool |
+| `<prefix>_describe_tool` | When a `--query-tools` file defines tools | Full description, details, parameters and columns of a custom tool; also the full notes and parameters of an operator tool (`<prefix>_group_aggregate`, `<prefix>_filter`, ...) |
 | `<prefix>_show`, `<prefix>_show_field` | Handles on (the default). Every server | Page a stored result; read a value that was shown cut |
 | Operators (`set_union`, `filter`, `join`, …) | Handles on. One server | See [Stored results](#stored-results-handles-and-operators) |
 | `<prefix>_calc_sql` | `--calc-sql` | Read-only SQLite `SELECT` over stored results |
@@ -584,7 +584,7 @@ The file may be any of:
 | --- | --- |
 | A **list** of tools | The simplest form: one file, all tools |
 | A **single tool** (a mapping with `name:`) | One tool per file, in a split tree |
-| A **mapping** with any of `groups:`, `tools:`, `include:`, `sharedParameters:` | Per-port server groups, a split tree, shared parameter text |
+| A **mapping** with any of `groups:`, `tools:`, `include:`, `sharedParameters:`, `lookups:`, `fiscalYearStartMonth:` | Per-port server groups, a split tree, shared parameter text, code lookups, the fiscal year |
 
 ```yaml
 # Mapping form: every key is optional.
@@ -618,6 +618,7 @@ A file that defines no tools is a startup error.
 | `requireHint` | no | Text appended to the `requireAnyOf` error: where to go when the question is wider than the filters the caller has |
 | `group` | no | Puts the tool on a logical server of its own. See [Tool groups](#tool-groups-one-server-per-domain) |
 | `dropEmptyColumns` | no | `csv`/`md` only: columns left out of the result when they are NULL or blank in every row. Lets one query serve several shapes, e.g. a `GroupBy` parameter whose unchosen levels come back NULL |
+| `effectiveDates` | no | `csv`/`md` only: two result columns, `[from, to]`, between which each row was in effect (a NULL end is open). A `join` with `AsOfLeft` uses them without the caller naming them. See [as-of joins](#date-periods-pivots-and-as-of-joins) |
 
 `outputFormat` also accepts the aliases `markdown`, `md-table`, `table` (for `md`)
 and `scalar-value`, `value` (for `scalar`).
@@ -1024,9 +1025,10 @@ handles, and never touches SQL Server:
 | `show_field` | Read the whole text of one value a reply showed cut (`…[+N chars, row R]`): `Handle`, `Row`, `Column`, and `Offset` to read on. On every server that carries `show` |
 | `set_union`, `set_intersect`, `set_difference` | Set logic over two or more handles (`Handle=qx3,qx5`) on a `Key` column list; the first handle's full rows come back (`Carry=false` for the key alone) |
 | `filter` | `Where`: `= <> < <= > >=`, `IN (…)`, `LIKE`, `BETWEEN`, `IS [NOT] NULL`, `AND`/`OR`/`NOT`, parentheses; `[Bracket Names]` for columns with spaces. A date column accepts the same dates as a date parameter, offsets included (`Birthdate <= '-15y'`), and a timestamp compared with a plain day compares by day |
-| `group_aggregate` | `By` columns; `Aggregates` from `count()`, `count(Col)`, `count_distinct`, `sum`, `avg`, `min`, `max`, `count_if(condition)`, `sum_if(Col, condition)`, `percent_of_total(Col)` (each group's share of the groups returned), each `AS name`; optional `Having`; `Total=true` adds a last row labelled `Total`; `Rollup=<lookup>` decodes the handle first so `By` can name the lookup's columns. Sums are net (negative rows subtract) |
-| `join` | `inner`, `left`, `semi` or `anti` on `On` (`CustomerID`, or `Left = Right`); a join that would exceed the store's row limit is refused before it runs |
-| `project` | Keep and rename columns (`Col AS Name`), optionally `Distinct`; `Add` computes new columns: `+ - * /`, `round`, `abs`, `coalesce`, `percent`, `ratio`, `if(cond, a, b)` and handle statistics (`@qx4.sum(Amount)`), e.g. `Add="round(percent(Amount, @qx7.sum(Amount)), 2) AS Pct"` |
+| `group_aggregate` | `By` columns; `Aggregates` from `count()`, `count(Col)`, `count_distinct`, `sum`, `avg`, `min`, `max`, `count_if(condition)`, `sum_if(Col, condition)`, `percent_of_total(Col)` (each group's share of the groups returned), `avg_if(Col, condition)`, `median(Col)`, `percentile(Col, p)` (the same as `calc`'s), `weighted_avg(Col, WeightCol)` (sum(Col × WeightCol) / sum(WeightCol)), `ratio_of_sums(NumCol, DenCol)` (sum(NumCol) / sum(DenCol), e.g. salary per FTE), each `AS name`; the new five skip NULLs and give NULL when there is nothing to divide by; optional `Having`; `Total=true` adds a last row labelled `Total`, aggregated from the underlying rows (a median of all rows, never a median of medians); `Rollup=<lookup>` decodes the handle first so `By` can name the lookup's columns. `By` also takes date periods: `month(Col)`, `quarter(Col)`, `year(Col)`, `week(Col)`, `fiscal_year(Col)` (see [Date periods, pivots and as-of joins](#date-periods-pivots-and-as-of-joins)). Sums are net (negative rows subtract) |
+| `pivot` | Long to wide: one row per value of `Rows`, one column per value of `Columns` (a column or a date period), each cell `Agg` (`sum` by default, `count`, `count_distinct`, `avg`, `min`, `max`) of `Value`; `Fill` for empty cells (default 0, or `blank`); `TotalColumn` / `TotalRow` add totals worked out from the underlying rows. Columns come in their natural order: date order for dates and periods, numeric for numbers, otherwise sorted. At most 200 columns |
+| `join` | `inner`, `left`, `semi` or `anti` on `On` (`CustomerID`, or `Left = Right`); a join that would exceed the store's row limit is refused before it runs. `AsOfLeft=<date column>` makes it an as-of join: each left row matches only the right rows in effect on its date |
+| `project` | Keep and rename columns (`Col AS Name`), optionally `Distinct`; `Add` computes new columns: `+ - * /`, `round`, `abs`, `coalesce`, `percent`, `ratio`, `if(cond, a, b)`, the date periods and handle statistics (`@qx4.sum(Amount)`), e.g. `Add="round(percent(Amount, @qx7.sum(Amount)), 2) AS Pct"` |
 | `sort_limit` | `OrderBy` and `Limit`, for top-N questions |
 | `calc` | Arithmetic and statistics: `+ - * /`, `round`, `abs`, `min`, `max`, `percent(part, whole)`, `ratio`, `days_between('d1','d2')`, and `@qx4.value(Col, Row)` (one cell; `-1` is the last row), `@qx4.row_count`, `@qx4.count(Col)`, `count_distinct`, `sum`, `avg`, `min`, `max`, `median`, `stdev`, `percentile(Col, p)`; several expressions separated by `;`. A number of five or more significant digits that equals a value in one of the caller's stored results, or an earlier calc answer, is refused with the reference to write instead (models otherwise copy figures off replies); `AllowLiterals=true` accepts a number the user typed. `project Add` applies the same check |
 | `calc_sql` | Only with `--calc-sql`: one read-only SQLite `SELECT`/`WITH` over handles written `@qx4`, run in a private in-memory database holding only those handles |
@@ -1075,6 +1077,54 @@ server. Each server's initialize instructions explain handles and name the
 operators in the exact form the model calls them; under
 `--tool-call-name='{server}_{tool}'` that is `<label>_<prefix>_filter`.
 
+### Date periods, pivots and as-of joins
+
+Three things that make results from different tools line up without a tool
+written for one report.
+
+**Date periods.** `group_aggregate`'s `By`, `pivot`'s `Rows` and `Columns`,
+and `project`'s `Add` take a period function over a date column:
+
+| Function | Value | Default name |
+| --- | --- | --- |
+| `month(Col)` | `2026-02` (text, yyyy-mm) | `Month` |
+| `quarter(Col)` | `2026-Q1` (calendar quarters) | `Quarter` |
+| `year(Col)` | `2026` | `Year` |
+| `week(Col)` | the date of the Monday that starts the week | `Week` |
+| `fiscal_year(Col)` | the year the fiscal year ends in: `2027` for July 2026 to June 2027 | `FiscalYear` |
+
+Periods follow calendar boundaries and come from the date itself, so month
+lengths and leap years need no arithmetic (2024-02-29 is in `2024-02`). Every
+period's value sorts in date order as it is. `AS` renames one:
+`By="Unit, month(AbsenceDate) AS AbsMonth"`. The fiscal year starts in the
+month a root tool file sets with `fiscalYearStartMonth:` (1-12, default 7):
+
+```yaml
+fiscalYearStartMonth: 7    # July to June, named for the year it ends
+```
+
+**Pivot.** `pivot Handle=qx6 Rows=Unit Columns=Month Value=Days TotalColumn=true TotalRow=true`
+turns the long result of a `group_aggregate` into a table with one column per
+month, for a heatmap or a crosstab. `Columns="month(AbsenceDate)"` pivots the
+raw rows directly. Totals aggregate the underlying rows, so an `avg` total is
+the average of the rows, not of the cells.
+
+**As-of joins.** A tool whose rows each hold between two dates (a position
+held from one date to another, an enrollment) can say so:
+
+```yaml
+effectiveDates: [ValidFrom, ValidTo]   # two result columns; a NULL end is open
+```
+
+The stored result remembers the pair (through `filter`, `sort_limit` and any
+operator that keeps both columns under their names), and `describe_tool` shows
+it. `join Left=qx3 Right=qx5 On=EmployeeID AsOfLeft=AbsenceDate` then matches
+each left row only to the right rows in effect on that row's own date, so a
+history on the right gives each row the value true on its date. For a result
+that does not carry its dates, `AsOfRight="From, To"` names them. The reply
+counts the left rows that found no row in effect, and warns when a left row
+matched more than one (a sum over the result would count it twice).
+
 ### Lookups: decoding codes and named rollups
 
 A root tool file may declare **lookups**: code tables the server joins onto a
@@ -1101,6 +1151,10 @@ lookups:
   trimmed and an empty cell is NULL. A file with a repeated key is refused at
   load.
 - `lookups:` belongs in the root file, not an included one.
+- `decode` is the general way to put a readable name beside any code column a
+  result carries, shown or hidden: declare one lookup per code, keyed on the
+  column name your tools use for it, and `decode Column=<that column>` finds
+  it. A join on a code then never needs a second join only to fetch its name.
 
 With lookups declared (and handles on), the operators server also carries:
 
@@ -1466,6 +1520,7 @@ Two parts need more than the default run:
 | `store.go`, `handles.go`, `profile.go` | The per-user result store, handle capture and `@handle` arguments, result profiles |
 | `handletools.go` | `show` and the operator tools |
 | `calc.go`, `calcparse.go`, `calcexpr.go` | The in-memory SQLite engine, the condition and aggregate grammar, `calc` arithmetic |
+| `calcperiod.go`, `pivot.go` | Date periods (`month(Col)` ...) for `By`, `Add` and `pivot`; the `pivot` operator |
 | `loopbreak.go` | The consecutive-failure STOP notice |
 | `config.yaml` | A commented Continue.dev configuration, two databases |
 | `query-tools.example.yaml` | A worked `--query-tools` file; kept loadable by the tests |
